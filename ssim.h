@@ -24,3 +24,15 @@ fusedssim_backward(
     torch::Tensor &dm_dsigma1_sq,
     torch::Tensor &dm_dsigma12
 );
+
+#ifdef FUSED_SSIM_CUDA
+// Fused loss + gradient (CUDA only): returns (mean SSIM, d mean / d img1).
+std::tuple<torch::Tensor,torch::Tensor>
+fusedssim_loss(
+    float C1,
+    float C2,
+    torch::Tensor &img1,
+    torch::Tensor &img2,
+    bool valid
+);
+#endif

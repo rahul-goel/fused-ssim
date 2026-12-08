@@ -13,6 +13,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   // 3D SSIM (CUDA only for now)
 #ifdef FUSED_SSIM_CUDA
+  m.def("fusedssim_loss", &fusedssim_loss);
   m.def("fusedssim3d", &fusedssim3d);
   m.def("fusedssim_backward3d", &fusedssim_backward3d);
 #endif
