@@ -208,6 +208,21 @@ This implementation is 5-8x faster than the previous fastest (to the best of my 
 
 <img src="./images/training_time_4090.png" width="30%"> <img src="./images/inference_time_4090.png" width="30%"> <img src="./images/inference_time_m1_pro.png" width="30%">
 
+### NVIDIA CUDA implementation notes
+The CUDA kernels give bit-identical results to the original fused-ssim kernels (same arithmetic, same order), and are faster:
+
+| Speed-up vs. original fused-ssim (B=5, C=1, 1500x1500) | forward | backward | training step | inference |
+|---|---|---|---|---|
+| L40S | 3.0x | 1.5x | 2.7x | 1.2x |
+| A100 | 1.3x | 1.85x | 1.7x | 1.06x |
+| H100 | 1.5x | 1.6x | 1.5x | 1.3x |
+| H200 | 1.4x | 1.65x | 1.5x | 1.3x |
+| B200 | 1.3x | 1.35x | 1.4x | 1.2x |
+
+- When the gradient of `fused_ssim(...)` is needed, the loss and its gradient are computed together in a single kernel; the SSIM map is never written to memory.
+- On GPUs with little memory bandwidth per SM (e.g. L40S, RTX 4090) the per-pixel derivative maps are recomputed in the backward pass instead of being stored by the forward pass, unless the problem fits in L2. On HBM GPUs (A100, H100, H200, B200) they are stored. The choice is automatic; to override it set `FUSED_SSIM_STORE_INTERMEDIATES=0` (recompute) or `=1` (store), and `FUSED_SSIM_FUSED_LOSS=0` to disable the fused loss kernel.
+- Correctness of all code paths can be checked with `python tests/test_correctness.py`.
+
 ## 3D data
 
 A simple extension of Fused-SSIM logic to 3D is likely to struggle due to the size of shared memory. It is circumvented by:
@@ -235,6 +250,8 @@ ssim_value = fused_ssim3d(predicted_image, gt_image)
 This implementation is ~11x faster than baseline [pytorch-msssim](https://github.com/VainF/pytorch-msssim) in 3D.
 
 <img src="./images/3D_training_time-nvidia-rtx-a5000.png" width="30%"> <img src="./images/3D_inference_time-nvidia-rtx-a5000.png" width="30%"> 
+
+The 3D kernels march along z with the 11-slice ring kept in registers, so the XY-filtered statistics never go through global memory; this makes a training step 1.9-3.9x faster than the previous version (L40S, A100, H200, B200). It also fixes incorrect results the previous version could give for multi-channel volumes whose height or width is not a multiple of the tile size (e.g. `(1, 2, 20, 70, 33)`).
 
 ## BibTeX
 If you leverage fused SSIM for your research work, please cite our main paper:
