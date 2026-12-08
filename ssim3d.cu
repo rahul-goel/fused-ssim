@@ -1,691 +1,342 @@
 #include <torch/extension.h>
-#include <cooperative_groups.h>
 #include <algorithm>
-#include <iostream>
+#include <cstdint>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
+#include <ATen/cuda/CUDAContext.h>
 
-namespace cg = cooperative_groups;
+#include "ssim_common.cuh"
 
-// ------------------------------------------
-// Constant Memory for Gaussian Coefficients
-// ------------------------------------------
-__constant__ float cGauss[11] = {
-    0.001028380123898387f,
-    0.0075987582094967365f,
-    0.036000773310661316f,
-    0.10936068743467331f,
-    0.21300552785396576f,
-    0.26601171493530273f,
-    0.21300552785396576f,
-    0.10936068743467331f,
-    0.036000773310661316f,
-    0.0075987582094967365f,
-    0.001028380123898387f
+// ============================================================================
+// Fused SSIM (3D), 11x11x11 separable Gaussian window (sigma = 1.5), zero
+// ("same") padding. Volumes are laid out (B, C, D, H, W).
+//
+// Optimizations (all exact; the arithmetic and its order are unchanged):
+//  * z-marching ("2.5D blocking", Micikevicius 2009): a block owns an XY tile
+//    and walks along z. For every z slice it computes the X and Y passes in
+//    shared memory and pushes the per-pixel result into an 11-slice ring that
+//    lives in registers; the Z pass is evaluated from that ring as soon as
+//    the slice 5 planes ahead is available. The X/Y-filtered statistics are
+//    therefore never written to (and read back from) global memory, which
+//    removes a 5-volume (forward) / 3-volume (backward) round trip.
+//  * The ring is indexed with compile-time indices (z loop unrolled by 11),
+//    so it stays in registers instead of spilling to local memory.
+//  * Depth is split into chunks and (batch, channel, chunk) is spread over
+//    the grid, so small volumes still fill the GPU.
+//  * Warp-wide 32-pixel rows: coalesced loads/stores.
+//  * Outputs allocated with empty_like (every element is written).
+//  * dL/dmap read through its strides (broadcast gradients stay broadcast).
+//  * 64-bit indexing throughout.
+// ============================================================================
+
+namespace {
+
+using fssim::gw;
+using fssim::sym_filter;
+constexpr int HALO3 = fssim::HALO;
+constexpr int WIN3  = fssim::WIN;           // 11
+constexpr int TW3   = 32;                   // tile width (= warp)
+constexpr int TH3   = 8;                    // tile height (= warps per block)
+constexpr int NT3   = TW3 * TH3;
+constexpr int SW3   = TW3 + 2 * HALO3;      // 42
+constexpr int SH3   = TH3 + 2 * HALO3;
+
+// Z pass over the 11-slice ring. Unlike the X/Y passes this sums the taps
+// sequentially (m = 0..10), as the original 3D kernel did. Slices s-10 .. s
+// live in slots (k + 1 + m) % 11, where slot k holds slice s.
+template <int N>
+__device__ __forceinline__ void z_filter(const float (&ring)[WIN3][N], int k, float (&sum)[N]) {
+#pragma unroll
+    for (int q = 0; q < N; ++q) sum[q] = 0.f;
+#pragma unroll
+    for (int m = 0; m < WIN3; ++m) {
+        const int slot = (k + 1 + m) % WIN3;
+        const int ad = m < HALO3 ? HALO3 - m : m - HALO3;
+        const float wt = gw(HALO3 - ad);
+#pragma unroll
+        for (int q = 0; q < N; ++q) sum[q] += ring[slot][q] * wt;
+    }
+}
+
+// SSIM and its partial derivatives, as in the original 3D kernel (which, unlike
+// the 2D one, neither clamps the variances nor the SSIM value).
+template <bool DERIV>
+__device__ __forceinline__ void ssim3d_from_stats(
+    const float s[5], float C1, float C2,
+    float& val, float& d_mu1, float& d_s1, float& d_s12)
+{
+    const float mu1 = s[0];
+    const float mu2 = s[2];
+    const float mu1_sq = mu1 * mu1;
+    const float mu2_sq = mu2 * mu2;
+    const float sigma1_sq = s[1] - mu1_sq;
+    const float sigma2_sq = s[3] - mu2_sq;
+    const float sigma12   = s[4] - mu1 * mu2;
+
+    const float A  = mu1_sq + mu2_sq + C1;
+    const float B  = sigma1_sq + sigma2_sq + C2;
+    const float C_ = 2.f * mu1 * mu2 + C1;
+    const float D_ = 2.f * sigma12 + C2;
+
+    val = (C_ * D_) / (A * B);
+    if (DERIV) {
+        d_mu1 = (
+            (mu2 * 2.f * D_) / (A * B)
+            - (mu2 * 2.f * C_) / (A * B)
+            - (mu1 * 2.f * C_ * D_) / (A * A * B)
+            + (mu1 * 2.f * C_ * D_) / (A * B * B));
+        d_s1  = (-C_ * D_) / (A * B * B);
+        d_s12 = (2.f * C_) / (A * B);
+    }
+}
+
+// Work decomposition shared by both kernels: blockIdx.z enumerates
+// (plane, depth chunk) pairs.
+struct ZWork {
+    int p;      // plane = b * CH + c
+    int z0;     // first output slice
+    int z1;     // one past last output slice
 };
-
-// ------------------------------------------
-// Block and Shared Memory Dimensions
-// ------------------------------------------
-#define BLOCK_X 16
-#define BLOCK_Y 16
-#define HALO    5
-
-#define SHARED_X (BLOCK_X + 2 * HALO)
-#define SHARED_Y (BLOCK_Y + 2 * HALO)
-
-// For partial results after horizontal pass
-#define CONV_X BLOCK_X
-#define CONV_Y SHARED_Y
-
-#define WINDOW_LENGTH (2 * HALO + 1)
-
-// ------------------------------------------
-// Utility: Safe pixel fetch w/ zero padding
-// ------------------------------------------
-__device__ __forceinline__ float get_pix_value(
-    const float* img, 
-    int b, int c, int z, int y, int x,
-    int CH, int H, int W, int D
-) {
-    if (x < 0 || x >= W || y < 0 || y >= H || z < 0 || z >= D) {
-        return 0.0f;
-    }
-    return img[b * CH * H * W * D + c * H * W * D + z * H * W + y * W + x]; //ZYX ordering
+__device__ __forceinline__ ZWork zwork(int w, int nchunks, int zc, int D) {
+    ZWork r;
+    r.p  = w / nchunks;
+    r.z0 = (w - r.p * nchunks) * zc;
+    r.z1 = min(r.z0 + zc, D);
+    return r;
 }
 
-__device__ __forceinline__ void load_stat_window(
-    float* __restrict__ buf0,
-    float* __restrict__ buf1,
-    float* __restrict__ buf2,
-    float* __restrict__ buf3,
-    float* __restrict__ buf4,
-    int slot,
-    int abs_z,
-    bool inside,
-    const float* __restrict__ stat0,
-    const float* __restrict__ stat1,
-    const float* __restrict__ stat2,
-    const float* __restrict__ stat3,
-    const float* __restrict__ stat4,
-    size_t channel_base,
-    size_t plane_stride,
-    size_t pix_offset,
-    int D
-) {
-    if (!inside || abs_z < 0 || abs_z >= D) {
-        buf0[slot] = 0.f;
-        buf1[slot] = 0.f;
-        buf2[slot] = 0.f;
-        buf3[slot] = 0.f;
-        buf4[slot] = 0.f;
-        return;
-    }
-    const size_t idx = channel_base + static_cast<size_t>(abs_z) * plane_stride + pix_offset;
-    buf0[slot] = stat0[idx];
-    buf1[slot] = stat1[idx];
-    buf2[slot] = stat2[idx];
-    buf3[slot] = stat3[idx];
-    buf4[slot] = stat4[idx];
-}
-
-
-__device__ __forceinline__ void load_back_window(
-    float* __restrict__ buf0,
-    float* __restrict__ buf1,
-    float* __restrict__ buf2,
-    int slot,
-    int abs_z,
-    bool inside,
-    const float* __restrict__ stat0,
-    const float* __restrict__ stat1,
-    const float* __restrict__ stat2,
-    size_t channel_base,
-    size_t plane_stride,
-    size_t pix_offset,
-    int D
-) {
-    if (!inside || abs_z < 0 || abs_z >= D) {
-        buf0[slot] = 0.f;
-        buf1[slot] = 0.f;
-        buf2[slot] = 0.f;
-        return;
-    }
-    const size_t idx = channel_base + static_cast<size_t>(abs_z) * plane_stride + pix_offset;
-    buf0[slot] = stat0[idx];
-    buf1[slot] = stat1[idx];
-    buf2[slot] = stat2[idx];
-}
-
-
-
-//    sigma1_sq, sigma2_sq, sigma12, etc.
-//  - Writes final SSIM map to ssim_map
-//  - Optionally writes partial derivatives
-//    to dm_dmu1, dm_dsigma1_sq, dm_dsigma12
-// ------------------------------------------
-__global__ void fusedssim3dCUDA(
-    int H, //height
-    int W, //width
-    int D, //depth
-    int B, //batch size
-    int CH, //channels
-    float C1, //const for SSIM
-    float C2, //const for SSIM
+// ----------------------------------------------------------------------------
+// Forward
+// ----------------------------------------------------------------------------
+template <bool TRAIN>
+__global__ void __launch_bounds__(NT3)
+fusedssim3d_fwd_kernel(
+    int D, int H, int W, int works, int nchunks, int zc,
+    float C1, float C2,
     const float* __restrict__ img1,
     const float* __restrict__ img2,
     float* __restrict__ ssim_map,
     float* __restrict__ dm_dmu1,
     float* __restrict__ dm_dsigma1_sq,
-    float* __restrict__ dm_dsigma12,
-    float* __restrict__ xy_stats
-) {
-    auto block = cg::this_thread_block();
-    // const int bIdx   = block.group_index().z;  // batch index
-    const int bIdx = block.group_index().z;
-    if (bIdx >= B) {
-        return;
-    }
-    const int pix_y  = block.group_index().y * BLOCK_Y + block.thread_index().y;
-    const int pix_x  = block.group_index().x * BLOCK_X + block.thread_index().x;
-    const bool inside = (pix_x < W) && (pix_y < H);
+    float* __restrict__ dm_dsigma12)
+{
+    __shared__ float2 sIn[SH3][SW3];
+    __shared__ float  sX[5][SH3][TW3];   // after X pass
 
-    const size_t plane_stride   = static_cast<size_t>(H) * static_cast<size_t>(W);
-    const size_t channel_stride = static_cast<size_t>(D) * plane_stride;
-    const size_t voxels_per_stat = static_cast<size_t>(B) * static_cast<size_t>(CH) * channel_stride;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int tid = ty * TW3 + tx;
+    const int x0 = blockIdx.x * TW3, y0 = blockIdx.y * TH3;
+    const int gx = x0 + tx, gy = y0 + ty;
+    const bool inside = gx < W && gy < H;
+    const int64_t plane = (int64_t)H * W;
+    const int64_t vol = plane * D;
 
-    float* stat0 = xy_stats;
-    float* stat1 = xy_stats + voxels_per_stat;
-    float* stat2 = xy_stats + 2 * voxels_per_stat;
-    float* stat3 = xy_stats + 3 * voxels_per_stat;
-    float* stat4 = xy_stats + 4 * voxels_per_stat;
+    for (int w = blockIdx.z; w < works; w += gridDim.z) {
+        const ZWork wk = zwork(w, nchunks, zc, D);
+        const float* __restrict__ X = img1 + wk.p * vol;
+        const float* __restrict__ Y = img2 + wk.p * vol;
+        const int64_t obase = wk.p * vol + (int64_t)gy * W + gx;
 
-    const size_t bc_base   = (static_cast<size_t>(bIdx) * static_cast<size_t>(CH)) * channel_stride;
-    const size_t pix_offset = inside ? (static_cast<size_t>(pix_y) * static_cast<size_t>(W) + pix_x) : size_t(0);
+        float ring[WIN3][5];
+#pragma unroll
+        for (int k = 0; k < WIN3; ++k)
+#pragma unroll
+            for (int q = 0; q < 5; ++q) ring[k][q] = 0.f;
 
-    // Shared memory for the tile (img1, img2)
-    __shared__ float sTile[SHARED_Y][SHARED_X][2];
-    // After horizontal pass, store partial sums here
-    // conv[y][x] -> (sumX, sumX^2, sumY, sumY^2, sumXY)
-    __shared__ float conv[CONV_Y][CONV_X][5];
+        const int nslices = (wk.z1 - wk.z0) + 2 * HALO3;
+        for (int s0 = 0; s0 < nslices; s0 += WIN3) {
+#pragma unroll
+            for (int k = 0; k < WIN3; ++k) {
+                const int s = s0 + k;
+                if (s >= nslices) break;
+                const int zz = wk.z0 - HALO3 + s;   // slice entering the ring (block-uniform)
 
-    for (int c = 0; c < CH; ++c) {
-        const size_t channel_base = bc_base + static_cast<size_t>(c) * channel_stride;
-        for (int z = 0; z < D; ++z) {
-            // ------------------------------------------------------------
-            // 1) Load (img1, img2) tile + halo into shared memory
-            // ------------------------------------------------------------
-            {
-                const int tileSize = SHARED_Y * SHARED_X;
-                const int threads = BLOCK_X * BLOCK_Y;
-                const int steps = (tileSize + threads - 1) / threads;
+                float st[5] = {0.f, 0.f, 0.f, 0.f, 0.f};
+                if (zz >= 0 && zz < D) {
+                    __syncthreads();   // previous slice is done with sIn / sX
+                    const float* __restrict__ Xs = X + zz * plane;
+                    const float* __restrict__ Ys = Y + zz * plane;
+                    for (int i = tid; i < SH3 * SW3; i += NT3) {
+                        const int ly = i / SW3, lx = i - (i / SW3) * SW3;
+                        const int yy = y0 + ly - HALO3, xx = x0 + lx - HALO3;
+                        float2 v = make_float2(0.f, 0.f);
+                        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
+                            const int64_t o = (int64_t)yy * W + xx;
+                            v.x = __ldg(Xs + o);
+                            v.y = __ldg(Ys + o);
+                        }
+                        sIn[ly][lx] = v;
+                    }
+                    __syncthreads();
 
-                const int tileStartY = block.group_index().y * BLOCK_Y;
-                const int tileStartX = block.group_index().x * BLOCK_X;
+                    // X pass (rows of the tile + Y halo)
+                    for (int ly = ty; ly < SH3; ly += TH3) {
+                        float st5[5];
+                        fssim::stats5(sIn[ly] + tx, st5);
+#pragma unroll
+                        for (int q = 0; q < 5; ++q) sX[q][ly][tx] = st5[q];
+                    }
+                    __syncthreads();
 
-                for (int s = 0; s < steps; ++s) {
-                    int tid = s * threads + block.thread_rank(); //thread id
-                    if (tid < tileSize) {
-                        int local_y = tid / SHARED_X;
-                        int local_x = tid % SHARED_X;
-                        int gy = tileStartY + local_y - HALO;
-                        int gx = tileStartX + local_x - HALO;
+                    // Y pass
+#pragma unroll
+                    for (int q = 0; q < 5; ++q)
+                        st[q] = sym_filter([&](int n) { return sX[q][ty + n][tx]; });
+                }
+                // push into the ring: slot k holds slice s (s ≡ k mod 11)
+#pragma unroll
+                for (int q = 0; q < 5; ++q) ring[k][q] = st[q];
 
-                        float X = get_pix_value(img1, bIdx, c, z, gy, gx, CH, H, W, D);
-                        float Y = get_pix_value(img2, bIdx, c, z, gy, gx, CH, H, W, D);
-
-                        sTile[local_y][local_x][0] = X;
-                        sTile[local_y][local_x][1] = Y;
+                if (s < 2 * HALO3) continue;
+                // Z pass for output slice z = zz - 5
+                const int z = zz - HALO3;
+                float sum[5];
+                z_filter(ring, k, sum);
+                if (inside) {
+                    float val, d_mu1, d_s1, d_s12;
+                    ssim3d_from_stats<TRAIN>(sum, C1, C2, val, d_mu1, d_s1, d_s12);
+                    const int64_t o = obase + (int64_t)z * plane;
+                    ssim_map[o] = val;
+                    if (TRAIN) {
+                        dm_dmu1[o]       = d_mu1;
+                        dm_dsigma1_sq[o] = d_s1;
+                        dm_dsigma12[o]   = d_s12;
                     }
                 }
             }
-            block.sync();
-
-            // ------------------------------------------------------------
-            // 2) X axis convolution (11x1) in shared memory
-            //    We'll accumulate symmetrical pairs around center.
-            // ------------------------------------------------------------
-             
-            
-            int ly = threadIdx.y;
-            int lx = threadIdx.x + HALO;  // skip left halo
-
-            float sumX   = 0.f;
-            float sumX2  = 0.f;
-            float sumY   = 0.f;
-            float sumY2  = 0.f;
-            float sumXY  = 0.f;
-
-            // #pragma unroll for those 5 pairs
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                float w = cGauss[HALO - d];
-                float Xleft  = sTile[ly][lx - d][0];
-                float Yleft  = sTile[ly][lx - d][1];
-                float Xright = sTile[ly][lx + d][0];
-                float Yright = sTile[ly][lx + d][1];
-
-                sumX  += (Xleft + Xright) * w;
-                sumX2 += ((Xleft * Xleft) + (Xright * Xright)) * w;
-                sumY  += (Yleft + Yright) * w;
-                sumY2 += ((Yleft * Yleft) + (Yright * Yright)) * w;
-                sumXY += ((Xleft * Yleft) + (Xright * Yright)) * w;
-            }
-            // center
-            {
-                float centerX = sTile[ly][lx][0];
-                float centerY = sTile[ly][lx][1];
-                float wc = cGauss[HALO];
-                sumX  += centerX * wc;
-                sumX2 += (centerX * centerX) * wc;
-                sumY  += centerY * wc;
-                sumY2 += (centerY * centerY) * wc;
-                sumXY += (centerX * centerY) * wc;
-            }
-
-            // Write out partial sums
-            conv[ly][threadIdx.x][0] = sumX;
-            conv[ly][threadIdx.x][1] = sumX2;
-            conv[ly][threadIdx.x][2] = sumY;
-            conv[ly][threadIdx.x][3] = sumY2;
-            conv[ly][threadIdx.x][4] = sumXY;
-
-            // Possibly handle second row in same warp
-            int ly2 = ly + BLOCK_Y;
-            if (ly2 < CONV_Y) {
-                sumX   = 0.f; sumX2  = 0.f;
-                sumY   = 0.f; sumY2  = 0.f;
-                sumXY  = 0.f;
-
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float Xleft  = sTile[ly2][lx - d][0];
-                    float Yleft  = sTile[ly2][lx - d][1];
-                    float Xright = sTile[ly2][lx + d][0];
-                    float Yright = sTile[ly2][lx + d][1];
-
-                    sumX  += (Xleft + Xright) * w;
-                    sumX2 += ((Xleft * Xleft) + (Xright * Xright)) * w;
-                    sumY  += (Yleft + Yright) * w;
-                    sumY2 += ((Yleft * Yleft) + (Yright * Yright)) * w;
-                    sumXY += ((Xleft * Yleft) + (Xright * Yright)) * w;
-                }
-                // center
-                
-                float cx = sTile[ly2][lx][0];
-                float cy = sTile[ly2][lx][1];
-                float wc = cGauss[HALO];
-                sumX  += cx * wc;
-                sumX2 += (cx * cx) * wc;
-                sumY  += cy * wc;
-                sumY2 += (cy * cy) * wc;
-                sumXY += (cx * cy) * wc;
-                
-                conv[ly2][threadIdx.x][0] = sumX;
-                conv[ly2][threadIdx.x][1] = sumX2;
-                conv[ly2][threadIdx.x][2] = sumY;
-                conv[ly2][threadIdx.x][3] = sumY2;
-                conv[ly2][threadIdx.x][4] = sumXY;
-            }
-            
-            block.sync();
-            // ------------------------------------------------------------
-            // 3) Y axis convolution (1x11)
-            // ------------------------------------------------------------   
-            
-            ly = threadIdx.y + HALO;
-            lx = threadIdx.x; 
-            
-            sumX = sumX2 = sumY = sumY2 = sumXY = 0.f;
-            
-            // #pragma unroll for those 5 pairs
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                float w = cGauss[HALO - d];
-                float* top = conv[ly - d][lx];
-                float* bot = conv[ly + d][lx];
-
-                sumX += (top[0] + bot[0]) * w;
-                sumX2 += (top[1] + bot[1]) * w;
-                sumY += (top[2] + bot[2]) * w;
-                sumY2 += (top[3] + bot[3]) * w;
-                sumXY += (top[4] + bot[4]) * w;
-            }
-
-            float wC = cGauss[HALO];
-            float* ctr = conv[ly][lx];
-            sumX += ctr[0] * wC;
-            sumX2 += ctr[1] * wC;
-            sumY += ctr[2] * wC;
-            sumY2 += ctr[3] * wC;
-            sumXY += ctr[4] * wC;
-
-            if (inside) {
-                const size_t idx = channel_base + static_cast<size_t>(z) * plane_stride + pix_offset;
-                stat0[idx] = sumX;
-                stat1[idx] = sumX2;
-                stat2[idx] = sumY;
-                stat3[idx] = sumY2;
-                stat4[idx] = sumXY;
-            }
-            
-            block.sync();
-        }    
-        // ------------------------------------------------------------
-        // 3) Z axis convolution (1x11) + final SSIM
-        //    Performed using a ring buffer window in registers
-        // ------------------------------------------------------------
-
-        if (inside) {
-            // Keep a sliding 11-slice (WINDOW_LENGTH) window in registers for each statistic.
-            // `head` always points at the slot that represents the current absolute z plane in window,
-            // while newer/older planes wrap around the buffer via modulo arithmetic.
-            float ring0[WINDOW_LENGTH];
-            float ring1[WINDOW_LENGTH];
-            float ring2[WINDOW_LENGTH];
-            float ring3[WINDOW_LENGTH];
-            float ring4[WINDOW_LENGTH];
-            
-            int head = 0;
-            // Prime the buffers with values for z in [-HALO, HALO] so every iteration can
-            // assume the window is already centered on the current plane.
-            for (int offset = -HALO; offset <= HALO; ++offset) {
-                int slot = (head + offset + HALO) % WINDOW_LENGTH;
-                load_stat_window(
-                    ring0, ring1, ring2, ring3, ring4,
-                    slot,
-                    offset,
-                    inside,
-                    stat0, stat1, stat2, stat3, stat4,
-                    channel_base,
-                    plane_stride,
-                    pix_offset,
-                    D
-                );
-            }
-
-            for (int z = 0; z < D; ++z) {
-                float sum0 = 0.f;
-                float sum1 = 0.f;
-                float sum2 = 0.f;
-                float sum3 = 0.f;
-                float sum4 = 0.f;
-#pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    // Convert relative offset d into a ring slot: +HALO prevents negatives and
-                    // modulo WINDOW_LENGTH wraps us around the 11-element circular window.
-                    int slot = (head + d + HALO) % WINDOW_LENGTH;
-                    int ad = (d < 0) ? -d : d;
-                    float w = cGauss[HALO - ad];
-                    sum0 += ring0[slot] * w;
-                    sum1 += ring1[slot] * w;
-                    sum2 += ring2[slot] * w;
-                    sum3 += ring3[slot] * w;
-                    sum4 += ring4[slot] * w;
-                }
-
-                const size_t idx = channel_base + static_cast<size_t>(z) * plane_stride + pix_offset;
-                float mu1 = sum0;
-                float mu2 = sum2;
-                float mu1_sq = mu1 * mu1;
-                float mu2_sq = mu2 * mu2;
-                float sigma1_sq = sum1 - mu1_sq;
-                float sigma2_sq = sum3 - mu2_sq;
-                float sigma12   = sum4 - mu1 * mu2;
-
-                float A = mu1_sq + mu2_sq + C1;
-                float B = sigma1_sq + sigma2_sq + C2;
-                float C_ = 2.f * mu1 * mu2 + C1;
-                float D_ = 2.f * sigma12 + C2;
-
-                float val = (C_ * D_) / (A * B);
-                ssim_map[idx] = val;
-
-                if (dm_dmu1) {
-                    float d_m_dmu1 = (
-                        (mu2 * 2.f * D_) / (A * B)
-                        - (mu2 * 2.f * C_) / (A * B)
-                        - (mu1 * 2.f * C_ * D_) / (A * A * B)
-                        + (mu1 * 2.f * C_ * D_) / (A * B * B)
-                    );
-                    float d_m_dsigma1_sq = (-C_ * D_) / (A * B * B);
-                    float d_m_dsigma12   = (2.f * C_) / (A * B);
-                    dm_dmu1[idx]       = d_m_dmu1;
-                    dm_dsigma1_sq[idx] = d_m_dsigma1_sq;
-                    dm_dsigma12[idx]   = d_m_dsigma12;
-                }
-
-                // Slide the window forward by one plane: advance `head` (new center),
-                // overwrite the slot that just wrapped around with the newly visible z+HALO+1.
-                head = (head + 1) % WINDOW_LENGTH;
-                int next_z = z + HALO + 1;
-                int slot_new = (head + WINDOW_LENGTH - 1) % WINDOW_LENGTH;
-                load_stat_window(
-                    ring0, ring1, ring2, ring3, ring4,
-                    slot_new,
-                    next_z,
-                    inside,
-                    stat0, stat1, stat2, stat3, stat4,
-                    channel_base,
-                    plane_stride,
-                    pix_offset,
-                    D
-                );
-            }
-        block.sync();
         }
+        __syncthreads();
     }
 }
 
-__global__ void fusedssim_backward3dCUDA(
-    int H,
-    int W,
-    int D,
-    int B,
-    int CH,
-    float C1,
-    float C2,
+// ----------------------------------------------------------------------------
+// Backward
+//   dL/dimg1 = G*(dm_dmu1*g) + 2*img1 * G*(dm_dsigma1_sq*g) + img2 * G*(dm_dsigma12*g)
+// ----------------------------------------------------------------------------
+__global__ void __launch_bounds__(NT3)
+fusedssim3d_bwd_kernel(
+    int D, int H, int W, int CH, int works, int nchunks, int zc,
     const float* __restrict__ img1,
     const float* __restrict__ img2,
     const float* __restrict__ dL_dmap,
+    int64_t gsb, int64_t gsc, int64_t gsd, int64_t gsh, int64_t gsw,
     float* __restrict__ dL_dimg1,
     const float* __restrict__ dm_dmu1,
     const float* __restrict__ dm_dsigma1_sq,
-    const float* __restrict__ dm_dsigma12,
-    float* __restrict__ yz_stats
-) {
-    auto block = cg::this_thread_block();
-    (void)C1;
-    (void)C2;
-    const int bIdx = block.group_index().z;
-    if (bIdx >= B) {
-        return;
-    }
+    const float* __restrict__ dm_dsigma12)
+{
+    __shared__ float sIn[3][SH3][SW3];
+    __shared__ float sX[3][SH3][TW3];
 
-    const int pix_y  = block.group_index().y * BLOCK_Y + block.thread_index().y;
-    const int pix_x  = block.group_index().x * BLOCK_X + block.thread_index().x;
-    const bool inside = (pix_x < W) && (pix_y < H);
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int tid = ty * TW3 + tx;
+    const int x0 = blockIdx.x * TW3, y0 = blockIdx.y * TH3;
+    const int gx = x0 + tx, gy = y0 + ty;
+    const bool inside = gx < W && gy < H;
+    const int64_t plane = (int64_t)H * W;
+    const int64_t vol = plane * D;
 
-    const size_t plane_stride   = static_cast<size_t>(H) * static_cast<size_t>(W);
-    const size_t channel_stride = static_cast<size_t>(D) * plane_stride;
-    const size_t voxels_per_stat = static_cast<size_t>(B) * static_cast<size_t>(CH) * channel_stride;
+    for (int w = blockIdx.z; w < works; w += gridDim.z) {
+        const ZWork wk = zwork(w, nchunks, zc, D);
+        const int64_t base = wk.p * vol;
+        const float* __restrict__ G = dL_dmap + (int64_t)(wk.p / CH) * gsb + (int64_t)(wk.p % CH) * gsc;
+        const int64_t obase = base + (int64_t)gy * W + gx;
 
-    float* stat0 = yz_stats;
-    float* stat1 = yz_stats + voxels_per_stat;
-    float* stat2 = yz_stats + 2 * voxels_per_stat;
+        float ring[WIN3][3];
+#pragma unroll
+        for (int k = 0; k < WIN3; ++k)
+#pragma unroll
+            for (int q = 0; q < 3; ++q) ring[k][q] = 0.f;
 
-    const size_t bc_base   = (static_cast<size_t>(bIdx) * static_cast<size_t>(CH)) * channel_stride;
-    const size_t pix_offset = inside ? (static_cast<size_t>(pix_y) * static_cast<size_t>(W) + pix_x) : size_t(0);
+        const int nslices = (wk.z1 - wk.z0) + 2 * HALO3;
+        for (int s0 = 0; s0 < nslices; s0 += WIN3) {
+#pragma unroll
+            for (int k = 0; k < WIN3; ++k) {
+                const int s = s0 + k;
+                if (s >= nslices) break;
+                const int zz = wk.z0 - HALO3 + s;
 
-    __shared__ float sTile[SHARED_Y][SHARED_X][3];
-    __shared__ float conv[CONV_Y][CONV_X][3];
+                float st[3] = {0.f, 0.f, 0.f};
+                if (zz >= 0 && zz < D) {
+                    __syncthreads();
+                    const int64_t sb = base + (int64_t)zz * plane;
+                    const float* __restrict__ Gs = G + zz * gsd;
+                    for (int i = tid; i < SH3 * SW3; i += NT3) {
+                        const int ly = i / SW3, lx = i - (i / SW3) * SW3;
+                        const int yy = y0 + ly - HALO3, xx = x0 + lx - HALO3;
+                        float v0 = 0.f, v1 = 0.f, v2 = 0.f;
+                        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
+                            const int64_t o = sb + (int64_t)yy * W + xx;
+                            const float chain = __ldg(Gs + yy * gsh + xx * gsw);
+                            v0 = __ldg(dm_dmu1 + o)       * chain;
+                            v1 = __ldg(dm_dsigma1_sq + o) * chain;
+                            v2 = __ldg(dm_dsigma12 + o)   * chain;
+                        }
+                        sIn[0][ly][lx] = v0;
+                        sIn[1][ly][lx] = v1;
+                        sIn[2][ly][lx] = v2;
+                    }
+                    __syncthreads();
 
-    const int tileSize = SHARED_Y * SHARED_X;
-    const int threads = BLOCK_X * BLOCK_Y;
-    const int steps = (tileSize + threads - 1) / threads;
-    const int tileStartY = block.group_index().y * BLOCK_Y;
-    const int tileStartX = block.group_index().x * BLOCK_X;
+                    for (int ly = ty; ly < SH3; ly += TH3) {
+#pragma unroll
+                        for (int q = 0; q < 3; ++q) {
+                            const float* row = sIn[q][ly] + tx;
+                            sX[q][ly][tx] = sym_filter([&](int n) { return row[n]; });
+                        }
+                    }
+                    __syncthreads();
 
-    for (int c = 0; c < CH; ++c) {
-        const size_t channel_base = bc_base + static_cast<size_t>(c) * channel_stride;
-
-        for (int z = 0; z < D; ++z) {
-            for (int s = 0; s < steps; ++s) {
-                int tid = s * threads + block.thread_rank();
-                if (tid < tileSize) {
-                    int local_y = tid / SHARED_X;
-                    int local_x = tid % SHARED_X;
-                    int gy = tileStartY + local_y - HALO;
-                    int gx = tileStartX + local_x - HALO;
-
-                    float chain = get_pix_value(dL_dmap, bIdx, c, z, gy, gx, CH, H, W, D);
-                    float vmu   = get_pix_value(dm_dmu1, bIdx, c, z, gy, gx, CH, H, W, D);
-                    float vs1   = get_pix_value(dm_dsigma1_sq, bIdx, c, z, gy, gx, CH, H, W, D);
-                    float vs12  = get_pix_value(dm_dsigma12, bIdx, c, z, gy, gx, CH, H, W, D);
-
-                    sTile[local_y][local_x][0] = vmu  * chain;
-                    sTile[local_y][local_x][1] = vs1  * chain;
-                    sTile[local_y][local_x][2] = vs12 * chain;
+#pragma unroll
+                    for (int q = 0; q < 3; ++q)
+                        st[q] = sym_filter([&](int n) { return sX[q][ty + n][tx]; });
                 }
-            }
-            block.sync();
-
-            //------------------------------------------------------------
-            // (2) X axis pass
-            //------------------------------------------------------------
-
-            int ly = threadIdx.y;
-            int lx = threadIdx.x + HALO;
-
-            float sum0 = 0.f;
-            float sum1 = 0.f;
-            float sum2 = 0.f;
-
 #pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                float w = cGauss[HALO - d];
-                float left0  = sTile[ly][lx - d][0];
-                float left1  = sTile[ly][lx - d][1];
-                float left2  = sTile[ly][lx - d][2];
-                float right0 = sTile[ly][lx + d][0];
-                float right1 = sTile[ly][lx + d][1];
-                float right2 = sTile[ly][lx + d][2];
+                for (int q = 0; q < 3; ++q) ring[k][q] = st[q];
 
-                sum0 += (left0 + right0) * w;
-                sum1 += (left1 + right1) * w;
-                sum2 += (left2 + right2) * w;
-            }
-            {
-                float wc = cGauss[HALO];
-                float c0 = sTile[ly][lx][0];
-                float c1 = sTile[ly][lx][1];
-                float c2 = sTile[ly][lx][2];
-                sum0 += c0 * wc;
-                sum1 += c1 * wc;
-                sum2 += c2 * wc;
-            }
-
-            conv[ly][threadIdx.x][0] = sum0;
-            conv[ly][threadIdx.x][1] = sum1;
-            conv[ly][threadIdx.x][2] = sum2;
-
-            int ly2 = ly + BLOCK_Y;
-            if (ly2 < CONV_Y) {
-                sum0 = sum1 = sum2 = 0.f;
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float left0  = sTile[ly2][lx - d][0];
-                    float left1  = sTile[ly2][lx - d][1];
-                    float left2  = sTile[ly2][lx - d][2];
-                    float right0 = sTile[ly2][lx + d][0];
-                    float right1 = sTile[ly2][lx + d][1];
-                    float right2 = sTile[ly2][lx + d][2];
-
-                    sum0 += (left0 + right0) * w;
-                    sum1 += (left1 + right1) * w;
-                    sum2 += (left2 + right2) * w;
+                if (s < 2 * HALO3) continue;
+                const int z = zz - HALO3;
+                float sum[3];
+                z_filter(ring, k, sum);
+                if (inside) {
+                    const int64_t o = obase + (int64_t)z * plane;
+                    dL_dimg1[o] = fssim::chain_rule(sum, __ldg(img1 + o), __ldg(img2 + o));
                 }
-                float wc = cGauss[HALO];
-                float c0 = sTile[ly2][lx][0];
-                float c1 = sTile[ly2][lx][1];
-                float c2 = sTile[ly2][lx][2];
-                sum0 += c0 * wc;
-                sum1 += c1 * wc;
-                sum2 += c2 * wc;
-
-                conv[ly2][threadIdx.x][0] = sum0;
-                conv[ly2][threadIdx.x][1] = sum1;
-                conv[ly2][threadIdx.x][2] = sum2;
-            }
-            block.sync();
-
-            //----------------------------------------------------------
-            // (2) Y axis pass
-            //----------------------------------------------------------
-
-            ly = threadIdx.y + HALO;
-            lx = threadIdx.x;
-
-            float out0 = 0.f;
-            float out1 = 0.f;
-            float out2 = 0.f;
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                float w = cGauss[HALO - d];
-                float* top = conv[ly - d][lx];
-                float* bot = conv[ly + d][lx];
-
-                out0 += (top[0] + bot[0]) * w;
-                out1 += (top[1] + bot[1]) * w;
-                out2 += (top[2] + bot[2]) * w;
-            }
-            {
-                float wc = cGauss[HALO];
-                float* ctr = conv[ly][lx];
-                out0 += ctr[0] * wc;
-                out1 += ctr[1] * wc;
-                out2 += ctr[2] * wc;
-            }
-
-            if (inside) {
-                const size_t idx = channel_base + static_cast<size_t>(z) * plane_stride + pix_offset;
-                stat0[idx] = out0;
-                stat1[idx] = out1;
-                stat2[idx] = out2;
-            }
-            block.sync();
-        }
-
-        //----------------------------------------------------------
-        // (3) Z axis pass -> finalize dL/d(img1)
-        //----------------------------------------------------------
-
-        if (inside) {
-            // Same ring-buffer pattern as forward pass: each slot represents one z-slice of the
-            // yz-filtered statistics, and `head` points at the current absolute z location.
-            float ring0[WINDOW_LENGTH];
-            float ring1[WINDOW_LENGTH];
-            float ring2[WINDOW_LENGTH];
-            int head = 0;
-            // Preload the buffer so the loop can consume a fully populated window.
-            for (int offset = -HALO; offset <= HALO; ++offset) {
-                int slot = (head + offset + HALO) % WINDOW_LENGTH;
-                load_back_window(
-                    ring0, ring1, ring2,
-                    slot,
-                    offset,
-                    inside,
-                    stat0, stat1, stat2,
-                    channel_base,
-                    plane_stride,
-                    pix_offset,
-                    D
-                );
-            }
-
-            for (int z = 0; z < D; ++z) {
-                float sum0 = 0.f;
-                float sum1 = 0.f;
-                float sum2 = 0.f;
-#pragma unroll
-                for (int d = -HALO; d <= HALO; ++d) {
-                    // Map the relative offset d back to the physical slot that cached it.
-                    int slot = (head + d + HALO) % WINDOW_LENGTH;
-                    int ad = (d < 0) ? -d : d;
-                    float w = cGauss[HALO - ad];
-                    sum0 += ring0[slot] * w;
-                    sum1 += ring1[slot] * w;
-                    sum2 += ring2[slot] * w;
-                }
-
-                float p1 = get_pix_value(img1, bIdx, c, z, pix_y, pix_x, CH, H, W, D);
-                float p2 = get_pix_value(img2, bIdx, c, z, pix_y, pix_x, CH, H, W, D);
-                const size_t idx = channel_base + static_cast<size_t>(z) * plane_stride + pix_offset;
-                float dL_dpix = sum0 + (2.f * p1) * sum1 + (p2) * sum2;
-                dL_dimg1[idx] = dL_dpix;
-
-                // Rotate the buffers: advance head and load the next plane entering the window.
-                head = (head + 1) % WINDOW_LENGTH;
-                int next_z = z + HALO + 1;
-                int slot_new = (head + WINDOW_LENGTH - 1) % WINDOW_LENGTH;
-                load_back_window(
-                    ring0, ring1, ring2,
-                    slot_new,
-                    next_z,
-                    inside,
-                    stat0, stat1, stat2,
-                    channel_base,
-                    plane_stride,
-                    pix_offset,
-                    D
-                );
             }
         }
-        block.sync();
+        __syncthreads();
     }
 }
 
+// Split depth into chunks so that there are enough blocks to fill the GPU.
+// Each chunk re-computes 10 halo slices, so chunks are kept >= 16 slices.
+struct ZSplit { int nchunks, zc, works; dim3 grid; };
+inline ZSplit zsplit(int D, int H, int W, int planes) {
+    const int tiles = ((W + TW3 - 1) / TW3) * ((H + TH3 - 1) / TH3);
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int64_t target = 8LL * sms;               // ~8 blocks per SM
+    const int64_t have = (int64_t)tiles * planes;
+    int nchunks = 1;
+    if (have < target) {
+        nchunks = (int)std::min<int64_t>((target + have - 1) / have, std::max(1, D / 16));
+        nchunks = std::max(1, nchunks);
+    }
+    ZSplit r;
+    r.zc = (D + nchunks - 1) / nchunks;
+    r.nchunks = (D + r.zc - 1) / r.zc;
+    r.works = planes * r.nchunks;
+    r.grid = dim3((W + TW3 - 1) / TW3, (H + TH3 - 1) / TH3, std::min(r.works, fssim::MAX_GRID_Z));
+    return r;
+}
+
+} // namespace
+
+// ------------------------------------------
+// PyTorch Interface (Forward)
+//   Returns (ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12).
+//   If train=false, derivative Tensors are empty.
+// ------------------------------------------
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fusedssim3d(
     float C1,
@@ -695,47 +346,42 @@ fusedssim3d(
     bool train
 ) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
-    int B  = img1.size(0);
-    int CH = img1.size(1);
-    int D  = img1.size(2);
-    int H  = img1.size(3);
-    int W  = img1.size(4);
+    TORCH_CHECK(img1.dim() == 5 && img1.sizes() == img2.sizes(), "fused_ssim3d: expected two (B, C, D, H, W) tensors of equal shape");
+    TORCH_CHECK(img1.scalar_type() == torch::kFloat && img2.scalar_type() == torch::kFloat, "fused_ssim3d: expected float32 tensors");
+    const int B  = img1.size(0);
+    const int CH = img1.size(1);
+    const int D  = img1.size(2);
+    const int H  = img1.size(3);
+    const int W  = img1.size(4);
 
-    // Launch config: each block covers one XY tile and marches across depth
-    dim3 grid((W + BLOCK_X - 1) / BLOCK_X,
-              (H + BLOCK_Y - 1) / BLOCK_Y,
-              B);
-    dim3 block(BLOCK_X, BLOCK_Y);
+    auto x = img1.contiguous();
+    auto y = img2.contiguous();
+    auto ssim_map = torch::empty_like(x, torch::MemoryFormat::Contiguous);
+    auto dm_dmu1       = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
+    auto dm_dsigma1_sq = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
+    auto dm_dsigma12   = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
+    if (ssim_map.numel() == 0) return std::make_tuple(ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
 
-    // Output SSIM map
-    auto ssim_map = torch::zeros_like(img1, img1.options()).contiguous();
-
-    // Optionally allocate derivative Tensors
-    auto dm_dmu1       = train ? torch::zeros_like(img1) : torch::empty({0}, img1.options());
-    auto dm_dsigma1_sq = train ? torch::zeros_like(img1) : torch::empty({0}, img1.options());
-    auto dm_dsigma12   = train ? torch::zeros_like(img1) : torch::empty({0}, img1.options());
-
-    auto xy_workspace = torch::empty({5, B, CH, D, H, W}, img1.options()).contiguous();
-
-    fusedssim3dCUDA<<<grid, block>>>(
-        H, W, D, B, CH, C1, C2,
-        img1.contiguous().data_ptr<float>(),
-        img2.contiguous().data_ptr<float>(),
-        ssim_map.data_ptr<float>(),
-        train ? dm_dmu1.data_ptr<float>()       : nullptr,
-        train ? dm_dsigma1_sq.data_ptr<float>() : nullptr,
-        train ? dm_dsigma12.data_ptr<float>()   : nullptr,
-        xy_workspace.data_ptr<float>()
-    );
-
+    const ZSplit zs = zsplit(D, H, W, B * CH);
+    const dim3 block(TW3, TH3);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (train) {
+        fusedssim3d_fwd_kernel<true><<<zs.grid, block, 0, stream>>>(
+            D, H, W, zs.works, zs.nchunks, zs.zc, C1, C2,
+            x.data_ptr<float>(), y.data_ptr<float>(), ssim_map.data_ptr<float>(),
+            dm_dmu1.data_ptr<float>(), dm_dsigma1_sq.data_ptr<float>(), dm_dsigma12.data_ptr<float>());
+    } else {
+        fusedssim3d_fwd_kernel<false><<<zs.grid, block, 0, stream>>>(
+            D, H, W, zs.works, zs.nchunks, zs.zc, C1, C2,
+            x.data_ptr<float>(), y.data_ptr<float>(), ssim_map.data_ptr<float>(),
+            nullptr, nullptr, nullptr);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return std::make_tuple(ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
 }
 
 // ------------------------------------------
 // PyTorch Interface (Backward)
-//   Takes the gradient wrt the SSIM map and
-//   the partial derivatives from forward;
-//   returns dL/d(img1).
 // ------------------------------------------
 torch::Tensor
 fusedssim_backward3d(
@@ -749,32 +395,32 @@ fusedssim_backward3d(
     torch::Tensor &dm_dsigma12
 ) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
-    int B  = img1.size(0);
-    int CH = img1.size(1);
-    int D  = img1.size(2);
-    int H  = img1.size(3);
-    int W  = img1.size(4);
+    const int B  = img1.size(0);
+    const int CH = img1.size(1);
+    const int D  = img1.size(2);
+    const int H  = img1.size(3);
+    const int W  = img1.size(4);
 
-    auto dL_dimg1 = torch::zeros_like(img1);
+    auto x = img1.contiguous();
+    auto y = img2.contiguous();
+    auto a = dm_dmu1.contiguous();
+    auto b = dm_dsigma1_sq.contiguous();
+    auto c = dm_dsigma12.contiguous();
+    auto g = dL_dmap.expand_as(x);
+    if (g.scalar_type() != torch::kFloat) g = g.to(torch::kFloat);
 
-    dim3 grid((W + BLOCK_X - 1) / BLOCK_X,
-              (H + BLOCK_Y - 1) / BLOCK_Y,
-              B);
-    dim3 block(BLOCK_X, BLOCK_Y);
+    auto dL_dimg1 = torch::empty_like(x, torch::MemoryFormat::Contiguous);
+    if (dL_dimg1.numel() == 0) return dL_dimg1;
 
-    auto back_workspace = torch::empty({3, B, CH, D, H, W}, img1.options()).contiguous();
-
-    fusedssim_backward3dCUDA<<<grid, block>>>(
-        H, W, D, B, CH, C1, C2,
-        img1.contiguous().data_ptr<float>(),
-        img2.contiguous().data_ptr<float>(),
-        dL_dmap.contiguous().data_ptr<float>(),
+    const ZSplit zs = zsplit(D, H, W, B * CH);
+    const dim3 block(TW3, TH3);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fusedssim3d_bwd_kernel<<<zs.grid, block, 0, stream>>>(
+        D, H, W, CH, zs.works, zs.nchunks, zs.zc,
+        x.data_ptr<float>(), y.data_ptr<float>(),
+        g.data_ptr<float>(), g.stride(0), g.stride(1), g.stride(2), g.stride(3), g.stride(4),
         dL_dimg1.data_ptr<float>(),
-        dm_dmu1.contiguous().data_ptr<float>(),
-        dm_dsigma1_sq.contiguous().data_ptr<float>(),
-        dm_dsigma12.contiguous().data_ptr<float>(),
-        back_workspace.data_ptr<float>()
-    );
-
+        a.data_ptr<float>(), b.data_ptr<float>(), c.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return dL_dimg1;
 }
