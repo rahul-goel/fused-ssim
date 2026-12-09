@@ -213,11 +213,15 @@ The CUDA kernels give bit-identical results to the original fused-ssim kernels (
 
 | Speed-up vs. original fused-ssim (B=5, C=1, 1500x1500) | forward | backward | training step | inference |
 |---|---|---|---|---|
-| L40S | 3.0x | 1.5x | 2.7x | 1.2x |
-| A100 | 1.3x | 1.85x | 1.7x | 1.06x |
-| H100 | 1.5x | 1.6x | 1.5x | 1.3x |
-| H200 | 1.4x | 1.65x | 1.5x | 1.3x |
-| B200 | 1.3x | 1.35x | 1.4x | 1.2x |
+| L40S | 3.0x | 1.7x | 2.8x | 1.2x |
+| RTX A6000 | 2.7x | 1.4x | 2.2x | 1.6x |
+| RTX PRO 6000 Blackwell | 2.8x | 1.3x | -* | 1.6x |
+| A100 | 1.3x | 1.8x | 1.8x | 1.1x |
+| H100 | 1.4x | 1.5x | 1.6x | 1.2x |
+| H200 | 1.4x | 1.5x | 1.55x | 1.2x |
+| B200 | 1.2x | 1.3x | 1.4x | 1.1x |
+
+\* host-bound on the test machine (the autograd step took ~0.7 ms at every size for both versions).
 
 - When the gradient of `fused_ssim(...)` is needed, the loss and its gradient are computed together in a single kernel; the SSIM map is never written to memory.
 - On GPUs with little memory bandwidth per SM (e.g. L40S, RTX 4090) the per-pixel derivative maps are recomputed in the backward pass instead of being stored by the forward pass, unless the problem fits in L2. On HBM GPUs (A100, H100, H200, B200) they are stored. The choice is automatic; to override it set `FUSED_SSIM_STORE_INTERMEDIATES=0` (recompute) or `=1` (store), and `FUSED_SSIM_FUSED_LOSS=0` to disable the fused loss kernel.
@@ -251,7 +255,7 @@ This implementation is ~11x faster than baseline [pytorch-msssim](https://github
 
 <img src="./images/3D_training_time-nvidia-rtx-a5000.png" width="30%"> <img src="./images/3D_inference_time-nvidia-rtx-a5000.png" width="30%"> 
 
-The 3D kernels march along z with the 11-slice ring kept in registers, so the XY-filtered statistics never go through global memory; this makes a training step 1.9-3.9x faster than the previous version (L40S, A100, H200, B200). It also fixes incorrect results the previous version could give for multi-channel volumes whose height or width is not a multiple of the tile size (e.g. `(1, 2, 20, 70, 33)`).
+The 3D kernels march along z with the 11-slice ring kept in registers, so the XY-filtered statistics never go through global memory; and the slices are software-pipelined (loads of slice s+2 overlap the filtering of slices s and s+1, one barrier per slice). A training step is 2.3-5.8x faster than the previous version (64^3 to 256^3 volumes on L40S, RTX A6000, RTX PRO 6000, A100 and H100). It also fixes incorrect results the previous version could give for multi-channel volumes whose height or width is not a multiple of the tile size (e.g. `(1, 2, 20, 70, 33)`).
 
 ## BibTeX
 If you leverage fused SSIM for your research work, please cite our main paper:

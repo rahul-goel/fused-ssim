@@ -119,7 +119,7 @@ __device__ __forceinline__ ZWork zwork(int w, int nchunks, int zc, int D) {
 // Slices s = 0 .. nslices-1 enter the ring in order; only slices with
 // 0 <= zz < D ("active", s in [sa, sb)) carry data, the others are zero.
 // Each active slice goes through
-//   LOAD  (global -> sIn[s & 1]; see the PIPE modes below)
+//   LOAD  (global -> sIn[s & 1]; see below)
 //   XP    (X pass: sIn[s & 1] -> sX[s & 1])
 //   YP    (Y pass: sX[s & 1] -> registers -> ring)
 // and iteration s overlaps the stages of three slices:
@@ -128,65 +128,42 @@ __device__ __forceinline__ ZWork zwork(int w, int nchunks, int zc, int D) {
 // read (sIn[(s+1)&1], sX[s&1]) are disjoint, so one barrier per slice suffices
 // (the original needed three).
 //
-// PIPE modes (how LOAD(s+2) is done):
-//   2: cp.async global -> shared issued at the start of the iteration and
-//      waited for before the barrier (sm_80+ only; forward default there)
-//   1: global -> registers at the start, registers -> shared at the end
-//   0: global -> registers -> shared at the end of the iteration (no
-//      prefetch: the latency is hidden by the other resident block)
-// Defaults were chosen by measurement (L40S, H200): the forward uses 2 on
-// sm_80+ and 0 before (mode 1 needs too many registers next to the 55-float
-// ring); the backward uses 1 (cp.async would need an extra shared-memory
-// pass to form the dm_* x dL/dmap products; that measured slower). Override
-// with -DFSSIM3D_FWD_PIPE=<n> / -DFSSIM3D_BWD_PIPE=<n> (bwd: 0 or 1).
+// How LOAD(s+2) is done (chosen by measurement on L40S / H100 / H200):
+//   forward, sm_80+: cp.async global -> shared, issued at the start of the
+//                    iteration and waited for before the barrier
+//   forward, older:  global -> shared at the end of the iteration (the
+//                    latency is hidden by the other resident block)
+//   backward:        global -> registers at the start, multiplied by dL/dmap
+//                    and stored to shared at the end (a cp.async variant
+//                    needs an extra shared pass for the products; slower)
+// The X-pass output is stored as one vector per pixel so the Y pass issues
+// 2-3 vector shared loads per row: backward float2 + float, forward float4 +
+// float, or float2 + float2 + float on sm_75 / sm_80 / sm_90 where the float4
+// layout pushes the kernel past 128 registers (8-byte spill, nvcc 12.9).
+// __launch_bounds__(.., 2) caps registers at 128; without it ptxas uses ~150
+// and occupancy halves.
 // ----------------------------------------------------------------------------
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define FSSIM3D_HAS_CPASYNC 1
+#define FSSIM3D_CPASYNC 1
 #else
-#define FSSIM3D_HAS_CPASYNC 0
+#define FSSIM3D_CPASYNC 0
 #endif
-#ifndef FSSIM3D_FWD_PIPE
-#define FSSIM3D_FWD_PIPE 2
-#endif
-#ifndef FSSIM3D_BWD_PIPE
-#define FSSIM3D_BWD_PIPE 1
-#endif
-// Layout of the X-pass output (FSSIM3D_FWD_SX4 / FSSIM3D_BWD_SX4):
-//   0: one plane per statistic (as before; 5 / 3 shared loads per Y-pass row)
-//   1: one vector per pixel: forward float4 + float, backward float2 + float
-//      (2 loads per row)
-//   2: forward only: float2 + float2 + float (3 loads per row)
-// Layout 1 is fastest but pushes the forward kernel 2 registers past the
-// 128-register cap (8-byte spill) on sm_75 / sm_80 / sm_90 with nvcc 12.9,
-// so the forward uses layout 2 there.
-#ifndef FSSIM3D_FWD_SX4
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
-#define FSSIM3D_FWD_SX4 2
+#define FSSIM3D_FWD_SPLIT_SX 1
 #else
-#define FSSIM3D_FWD_SX4 1
+#define FSSIM3D_FWD_SPLIT_SX 0
 #endif
-#endif
-#ifndef FSSIM3D_BWD_SX4
-#define FSSIM3D_BWD_SX4 1
-#endif
-// 2 blocks per SM: caps registers at 128 (without it ptxas goes to ~150 and
-// occupancy halves).
-#ifndef FSSIM3D_MINB
-#define FSSIM3D_MINB 2
-#endif
-constexpr int FWD_PIPE = (FSSIM3D_FWD_PIPE == 2 && !FSSIM3D_HAS_CPASYNC) ? 0 : FSSIM3D_FWD_PIPE;
-constexpr int BWD_PIPE = FSSIM3D_BWD_PIPE == 2 ? 0 : FSSIM3D_BWD_PIPE;
 
 // 4-byte asynchronous global -> shared copy; zero-fills when !valid.
 __device__ __forceinline__ void cp_async4(void* smem, const float* gmem, bool valid) {
-#if FSSIM3D_HAS_CPASYNC
+#if FSSIM3D_CPASYNC
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem), "r"(valid ? 4 : 0));
 #endif
 }
 __device__ __forceinline__ void cp_async_wait_all() {
-#if FSSIM3D_HAS_CPASYNC
+#if FSSIM3D_CPASYNC
     asm volatile("cp.async.wait_all;\n" ::: "memory");
 #endif
 }
@@ -203,7 +180,7 @@ struct Tile3 {
 // Forward
 // ----------------------------------------------------------------------------
 template <bool TRAIN, int TH = TH3>
-__global__ void __launch_bounds__(TW3 * TH, FSSIM3D_MINB)
+__global__ void __launch_bounds__(TW3 * TH, 2)
 fusedssim3d_fwd_kernel(
     int D, int H, int W, int works, int nchunks, int zc,
     float C1, float C2,
@@ -215,17 +192,15 @@ fusedssim3d_fwd_kernel(
     float* __restrict__ dm_dsigma12)
 {
     using T = Tile3<TH>;
-    constexpr int NT = T::NT, SH = T::SH, NE = T::NE, NLD = T::NLD;
+    constexpr int NT = T::NT, SH = T::SH, NE = T::NE;
     __shared__ float2 sIn[2][SH][SW3];
-#if FSSIM3D_FWD_SX4 == 2
+#if FSSIM3D_FWD_SPLIT_SX
     __shared__ float2 sXa[2][SH][TW3];     // after X pass: stats 0, 1
     __shared__ float2 sXc[2][SH][TW3];     //               stats 2, 3
     __shared__ float  sXb[2][SH][TW3];     //               stat 4
-#elif FSSIM3D_FWD_SX4
+#else
     __shared__ float4 sXa[2][SH][TW3];     // after X pass: stats 0..3
     __shared__ float  sXb[2][SH][TW3];     //               stat 4
-#else
-    __shared__ float  sX[2][5][SH][TW3];   // after X pass
 #endif
 
     const int tx = threadIdx.x, ty = threadIdx.y;
@@ -254,26 +229,11 @@ fusedssim3d_fwd_kernel(
             }
             return v;
         };
-        // PIPE 1: global -> registers / registers -> sIn
-        auto load = [&](int zz, float2 (&r)[NLD]) {
-#pragma unroll
-            for (int j = 0; j < NLD; ++j) {
-                const int i = tid + j * NT;
-                r[j] = (NE % NT == 0 || i < NE) ? fetch(zz, i) : make_float2(0.f, 0.f);
-            }
-        };
-        auto store = [&](int buf, const float2 (&r)[NLD]) {
-#pragma unroll
-            for (int j = 0; j < NLD; ++j) {
-                const int i = tid + j * NT;
-                if (NE % NT == 0 || i < NE) (&sIn[buf][0][0])[i] = r[j];
-            }
-        };
-        // PIPE 0: global -> sIn
+        // global -> sIn
         auto load_sync = [&](int zz, int buf) {
             for (int i = tid; i < NE; i += NT) (&sIn[buf][0][0])[i] = fetch(zz, i);
         };
-        // PIPE 2: cp.async global -> sIn
+        // cp.async global -> sIn (sm_80+)
         auto load_async = [&](int zz, int buf) {
             for (int i = tid; i < NE; i += NT) {
                 const int ly = i / SW3, lx = i - (i / SW3) * SW3;
@@ -289,17 +249,13 @@ fusedssim3d_fwd_kernel(
             for (int ly = ty; ly < SH; ly += TH) {
                 float st5[5];
                 fssim::stats5(sIn[buf][ly] + tx, st5);
-#if FSSIM3D_FWD_SX4 == 2
+#if FSSIM3D_FWD_SPLIT_SX
                 sXa[buf][ly][tx] = make_float2(st5[0], st5[1]);
                 sXc[buf][ly][tx] = make_float2(st5[2], st5[3]);
-                sXb[buf][ly][tx] = st5[4];
-#elif FSSIM3D_FWD_SX4
-                sXa[buf][ly][tx] = make_float4(st5[0], st5[1], st5[2], st5[3]);
-                sXb[buf][ly][tx] = st5[4];
 #else
-#pragma unroll
-                for (int q = 0; q < 5; ++q) sX[buf][q][ly][tx] = st5[q];
+                sXa[buf][ly][tx] = make_float4(st5[0], st5[1], st5[2], st5[3]);
 #endif
+                sXb[buf][ly][tx] = st5[4];
             }
         };
 
@@ -309,7 +265,7 @@ fusedssim3d_fwd_kernel(
         const int sb = min(nslices, D - zbeg);                // one past last active slice
 
         // prologue: sX[sa&1] = XP(sa), sIn[(sa+1)&1] = slice sa+1
-        if (FWD_PIPE == 2) {
+        if (FSSIM3D_CPASYNC) {
             load_async(zbeg + sa, sa & 1);
             if (sa + 1 < sb) load_async(zbeg + sa + 1, (sa + 1) & 1);
             cp_async_wait_all();
@@ -337,11 +293,7 @@ fusedssim3d_fwd_kernel(
                 const bool act = s >= sa && s < sb;          // block-uniform
                 const bool ld2 = act && s + 2 < sb;
 
-                float2 r[NLD];
-                if (ld2) {
-                    if (FWD_PIPE == 2)      load_async(zbeg + s + 2, s & 1);
-                    else if (FWD_PIPE == 1) load(zbeg + s + 2, r);
-                }
+                if (ld2 && FSSIM3D_CPASYNC) load_async(zbeg + s + 2, s & 1);
                 // ring slot k receives slice s (s ≡ k mod 11); its old content
                 // (slice s-11) is no longer needed. Accumulate the Y pass in place.
                 float (&st)[5] = ring[k];
@@ -350,8 +302,9 @@ fusedssim3d_fwd_kernel(
                 if (act) {
                     if (s + 1 < sb) xpass((s + 1) & 1);
                     // Y pass
-#if FSSIM3D_FWD_SX4 == 2
+                    // sym_filter for the five stats at once (same per-stat order)
                     const int b = s & 1;
+#if FSSIM3D_FWD_SPLIT_SX
 #pragma unroll
                     for (int d = 1; d <= HALO3; ++d) {
                         const float2 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
@@ -369,26 +322,7 @@ fusedssim3d_fwd_kernel(
                     st[2] += c2.x * gw(HALO3);
                     st[3] += c2.y * gw(HALO3);
                     st[4] += sXb[b][ty + HALO3][tx] * gw(HALO3);
-#elif FSSIM3D_FWD_SX4 == 3
-                    // stats 0..3 (float4 rows), then stat 4 (same per-stat order)
-                    const int b = s & 1;
-#pragma unroll
-                    for (int d = 1; d <= HALO3; ++d) {
-                        const float4 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
-                        st[0] += (u.x + v.x) * gw(HALO3 - d);
-                        st[1] += (u.y + v.y) * gw(HALO3 - d);
-                        st[2] += (u.z + v.z) * gw(HALO3 - d);
-                        st[3] += (u.w + v.w) * gw(HALO3 - d);
-                    }
-                    const float4 c = sXa[b][ty + HALO3][tx];
-                    st[0] += c.x * gw(HALO3);
-                    st[1] += c.y * gw(HALO3);
-                    st[2] += c.z * gw(HALO3);
-                    st[3] += c.w * gw(HALO3);
-                    st[4] = sym_filter([&](int n) { return sXb[b][ty + n][tx]; });
-#elif FSSIM3D_FWD_SX4
-                    // sym_filter for the five stats at once (same per-stat order)
-                    const int b = s & 1;
+#else
 #pragma unroll
                     for (int d = 1; d <= HALO3; ++d) {
                         const float4 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
@@ -405,10 +339,6 @@ fusedssim3d_fwd_kernel(
                     st[2] += c.z * gw(HALO3);
                     st[3] += c.w * gw(HALO3);
                     st[4] += sXb[b][ty + HALO3][tx] * gw(HALO3);
-#else
-#pragma unroll
-                    for (int q = 0; q < 5; ++q)
-                        st[q] = sym_filter([&](int n) { return sX[s & 1][q][ty + n][tx]; });
 #endif
                 }
                 if (s >= 2 * HALO3) {
@@ -430,9 +360,8 @@ fusedssim3d_fwd_kernel(
                 }
                 if (act) {
                     if (ld2) {
-                        if (FWD_PIPE == 2)      cp_async_wait_all();
-                        else if (FWD_PIPE == 1) store(s & 1, r);
-                        else                    load_sync(zbeg + s + 2, s & 1);
+                        if (FSSIM3D_CPASYNC) cp_async_wait_all();
+                        else                 load_sync(zbeg + s + 2, s & 1);
                     }
                     __syncthreads();
                 }
@@ -445,10 +374,10 @@ fusedssim3d_fwd_kernel(
 // ----------------------------------------------------------------------------
 // Backward
 //   dL/dimg1 = G*(dm_dmu1*g) + 2*img1 * G*(dm_dsigma1_sq*g) + img2 * G*(dm_dsigma12*g)
-// Same pipeline as the forward (modes 0 and 1).
+// Same pipeline as the forward, with register prefetch of slice s+2.
 // ----------------------------------------------------------------------------
 template <int TH = TH3>
-__global__ void __launch_bounds__(TW3 * TH, FSSIM3D_MINB)
+__global__ void __launch_bounds__(TW3 * TH, 2)
 fusedssim3d_bwd_kernel(
     int D, int H, int W, int CH, int works, int nchunks, int zc,
     const float* __restrict__ img1,
@@ -463,12 +392,8 @@ fusedssim3d_bwd_kernel(
     using T = Tile3<TH>;
     constexpr int NT = T::NT, SH = T::SH, NE = T::NE, NLD = T::NLD;
     __shared__ float sIn[2][3][SH][SW3];
-#if FSSIM3D_BWD_SX4
-    __shared__ float2 sXa[2][SH][TW3];
-    __shared__ float  sXb[2][SH][TW3];
-#else
-    __shared__ float sX[2][3][SH][TW3];
-#endif
+    __shared__ float2 sXa[2][SH][TW3];     // after X pass: stats 0, 1
+    __shared__ float  sXb[2][SH][TW3];     //               stat 2
 
     const int tx = threadIdx.x, ty = threadIdx.y;
     const int tid = ty * TW3 + tx;
@@ -533,13 +458,8 @@ fusedssim3d_bwd_kernel(
                     const float* row = sIn[buf][q][ly] + tx;
                     st3[q] = sym_filter([&](int n) { return row[n]; });
                 }
-#if FSSIM3D_BWD_SX4
                 sXa[buf][ly][tx] = make_float2(st3[0], st3[1]);
                 sXb[buf][ly][tx] = st3[2];
-#else
-#pragma unroll
-                for (int q = 0; q < 3; ++q) sX[buf][q][ly][tx] = st3[q];
-#endif
             }
         };
 
@@ -569,7 +489,7 @@ fusedssim3d_bwd_kernel(
                 const bool ld2 = act && s + 2 < sb;
 
                 float r[NLD][4];
-                if (ld2 && BWD_PIPE == 1) load(zbeg + s + 2, r);
+                if (ld2) load(zbeg + s + 2, r);
                 const int z = zbeg + s - HALO3;
                 const int64_t o = obase + (int64_t)z * plane;
                 float p1 = 0.f, p2 = 0.f;
@@ -580,7 +500,6 @@ fusedssim3d_bwd_kernel(
                 for (int q = 0; q < 3; ++q) st[q] = 0.f;
                 if (act) {
                     if (s + 1 < sb) xpass((s + 1) & 1);
-#if FSSIM3D_BWD_SX4
                     const int b = s & 1;
 #pragma unroll
                     for (int d = 1; d <= HALO3; ++d) {
@@ -594,11 +513,6 @@ fusedssim3d_bwd_kernel(
                     st[0] += c.x * gw(HALO3);
                     st[1] += c.y * gw(HALO3);
                     st[2] += sXb[b][ty + HALO3][tx] * gw(HALO3);
-#else
-#pragma unroll
-                    for (int q = 0; q < 3; ++q)
-                        st[q] = sym_filter([&](int n) { return sX[s & 1][q][ty + n][tx]; });
-#endif
                 }
                 if (s >= 2 * HALO3) {
                     float sum[3];
@@ -606,10 +520,7 @@ fusedssim3d_bwd_kernel(
                     if (inside) dL_dimg1[o] = fssim::chain_rule(sum, p1, p2);
                 }
                 if (act) {
-                    if (ld2) {
-                        if (BWD_PIPE == 1) store(s & 1, r);
-                        else               load_sync(zbeg + s + 2, s & 1);
-                    }
+                    if (ld2) store(s & 1, r);
                     __syncthreads();
                 }
             }
