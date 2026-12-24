@@ -77,58 +77,83 @@ def rel(a, b):
     return ((a.double() - b).abs().max() / b.abs().max().clamp_min(1e-30)).item()
 
 
+class Checker:
+    """Prints each check and remembers the failures."""
+
+    def __init__(self):
+        self.failures = []
+
+    def expect(self, name, error, tolerance):
+        passed = error <= tolerance
+        print(f"  {'ok' if passed else 'FAIL':4} {name}: {error:.2e}")
+        if not passed:
+            self.failures.append(name)
+
+
+def reference_loss(img1, img2, padding="same"):
+    """fp64 mean SSIM and its gradient with respect to img1."""
+    img1 = img1.double().requires_grad_(True)
+    ssim_map = ref_map(img1, img2.double())
+    loss = (crop(ssim_map) if padding == "valid" else ssim_map).mean()
+    loss.backward()
+    return loss.item(), img1.grad
+
+
+def check_loss_2d(checker, img1, img2, padding):
+    from fused_ssim import fused_ssim
+    ref_loss, ref_grad = reference_loss(img1, img2, padding)
+    name = f"{tuple(img1.shape)} {padding}"
+
+    param = img1.clone().requires_grad_(True)
+    loss = fused_ssim(param, img2, padding)
+    loss.backward()
+    checker.expect(f"{name} loss", abs(loss.item() - ref_loss), TOL_LOSS)
+    checker.expect(f"{name} loss grad", rel(param.grad, ref_grad), TOL_GRAD)
+
+    with torch.no_grad():
+        inference = fused_ssim(img1, img2, padding, train=False)
+    checker.expect(f"{name} inference", abs(inference.item() - ref_loss), TOL_LOSS)
+
+
+def check_map_2d(checker, img1, img2):
+    """Per-pixel SSIM map with an arbitrary upstream gradient."""
+    from fused_ssim import FusedSSIMMap
+    upstream = torch.randn_like(img1)
+    ref_img1 = img1.double().requires_grad_(True)
+    ref = ref_map(ref_img1, img2.double())
+    (ref * upstream.double()).sum().backward()
+
+    param = img1.clone().requires_grad_(True)
+    ssim_map = FusedSSIMMap.apply(C1, C2, param, img2, "same", True, 2)
+    (ssim_map * upstream).sum().backward()
+    name = f"{tuple(img1.shape)}"
+    checker.expect(f"{name} map", (ssim_map.double() - ref).abs().max().item(), TOL_MAP)
+    checker.expect(f"{name} map grad", rel(param.grad, ref_img1.grad), TOL_GRAD)
+
+
+def check_loss_3d(checker, img1, img2):
+    from fused_ssim import fused_ssim3d
+    ref_loss, ref_grad = reference_loss(img1, img2)
+    param = img1.clone().requires_grad_(True)
+    loss = fused_ssim3d(param, img2)
+    loss.backward()
+    name = f"3D {tuple(img1.shape)}"
+    checker.expect(f"{name} loss", abs(loss.item() - ref_loss), TOL_LOSS)
+    checker.expect(f"{name} loss grad", rel(param.grad, ref_grad), TOL_GRAD)
+
+
 def worker():
-    from fused_ssim import fused_ssim, fused_ssim3d, FusedSSIMMap
-    failures = []
-
-    def expect(name, err, tol):
-        status = "ok" if err <= tol else "FAIL"
-        print(f"  {status:4} {name}: {err:.2e}")
-        if err > tol:
-            failures.append(name)
-
+    """Runs all checks with the settings of this process; returns the exit code."""
+    checker = Checker()
     for shape in SHAPES_2D:
-        i1, i2 = inputs(shape, 0)
-        for padding in ("same", "valid"):
-            if padding == "valid" and min(shape[2:]) <= 10:
-                continue
-            d1 = i1.double().requires_grad_(True)
-            ref = ref_map(d1, i2.double())
-            ref_loss = (crop(ref) if padding == "valid" else ref).mean()
-            ref_loss.backward()
-
-            p = i1.clone().requires_grad_(True)
-            loss = fused_ssim(p, i2, padding)
-            loss.backward()
-            expect(f"{shape} {padding} loss", abs(loss.item() - ref_loss.item()), TOL_LOSS)
-            expect(f"{shape} {padding} loss grad", rel(p.grad, d1.grad), TOL_GRAD)
-            with torch.no_grad():
-                inf = fused_ssim(i1, i2, padding, train=False)
-            expect(f"{shape} {padding} inference", abs(inf.item() - ref_loss.item()), TOL_LOSS)
-
-        # per-pixel map with an arbitrary upstream gradient
-        g = torch.randn(shape, device="cuda")
-        d1 = i1.double().requires_grad_(True)
-        ref = ref_map(d1, i2.double())
-        (ref * g.double()).sum().backward()
-        p = i1.clone().requires_grad_(True)
-        m = FusedSSIMMap.apply(C1, C2, p, i2, "same", True, 2)
-        (m * g).sum().backward()
-        expect(f"{shape} map", (m.double() - ref).abs().max().item(), TOL_MAP)
-        expect(f"{shape} map grad", rel(p.grad, d1.grad), TOL_GRAD)
-
+        img1, img2 = inputs(shape, seed=0)
+        check_loss_2d(checker, img1, img2, "same")
+        if min(shape[2:]) > 10:
+            check_loss_2d(checker, img1, img2, "valid")
+        check_map_2d(checker, img1, img2)
     for shape in SHAPES_3D:
-        i1, i2 = inputs(shape, 1)
-        d1 = i1.double().requires_grad_(True)
-        ref_loss = ref_map(d1, i2.double()).mean()
-        ref_loss.backward()
-        p = i1.clone().requires_grad_(True)
-        loss = fused_ssim3d(p, i2)
-        loss.backward()
-        expect(f"3D {shape} loss", abs(loss.item() - ref_loss.item()), TOL_LOSS)
-        expect(f"3D {shape} loss grad", rel(p.grad, d1.grad), TOL_GRAD)
-
-    return 1 if failures else 0
+        check_loss_3d(checker, *inputs(shape, seed=1))
+    return 1 if checker.failures else 0
 
 
 def main():

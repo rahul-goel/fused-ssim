@@ -6,183 +6,186 @@
 #include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/CUDAContext.h>
 
+#include "ssim3d.h"
 #include "ssim_common.cuh"
 
 // ============================================================================
-// Fused SSIM (3D), 11x11x11 separable Gaussian window (sigma = 1.5), zero
-// ("same") padding. Volumes are laid out (B, C, D, H, W).
+// Fused SSIM (3D): 11x11x11 Gaussian window (sigma = 1.5), zero ("same")
+// padding. Volumes are laid out (B, C, D, H, W).
 //
-// Optimizations (all exact; the arithmetic and its order are unchanged):
-//  * z-marching ("2.5D blocking", Micikevicius 2009): a block owns an XY tile
-//    and walks along z. For every z slice it computes the X and Y passes in
-//    shared memory and pushes the per-pixel result into an 11-slice ring that
-//    lives in registers; the Z pass is evaluated from that ring as soon as
-//    the slice 5 planes ahead is available. The X/Y-filtered statistics are
-//    therefore never written to (and read back from) global memory, which
-//    removes a 5-volume (forward) / 3-volume (backward) round trip.
-//  * The ring is indexed with compile-time indices (z loop unrolled by 11),
-//    so it stays in registers instead of spilling to local memory.
-//  * Software pipeline over slices (see "Slice pipeline" below): the input
-//    tile and the X-pass output are double-buffered in shared memory, the
-//    loads of slice s+2 (cp.async on sm_80+) and the X pass of slice s+1 run
-//    in the iteration that does the Y and Z passes of slice s, so there is a
-//    single __syncthreads per slice instead of three.
-//  * X-pass output stored as one vector per pixel: the Y pass issues 2-3
-//    vector shared loads per row instead of 5 (forward) / 3 (backward).
-//  * Depth is split into chunks and (batch, channel, chunk) is spread over
-//    the grid, so small volumes still fill the GPU.
-//  * Warp-wide 32-pixel rows: coalesced loads/stores.
-//  * Outputs allocated with empty_like (every element is written).
-//  * dL/dmap read through its strides (broadcast gradients stay broadcast).
-//  * 64-bit indexing throughout.
+// Both kernels work the same way. A block owns a 32 x 8 tile in x and y and
+// walks along z, one slice per step. Each slice goes through:
+//
+//   load     global memory -> shared `input`      tile plus a 5-pixel halo
+//   x pass   `input`       -> shared `x_blurred`  blur along x
+//   y pass   `x_blurred`   -> register window     blur along y
+//
+// The window keeps the last 11 blurred slices. Once it is full, the z pass
+// blurs across it and one output slice is written.
+//
+// Three slices are in progress at the same time, so that loading overlaps with
+// computing and one barrier per step is enough. Step s does:
+//
+//   start loading slice s + 2
+//   x pass of slice s + 1
+//   y pass of slice s, then z pass and output
+//   finish loading slice s + 2
+//   barrier
+//
+// `input` and `x_blurred` therefore have two buffers each, slice s using buffer
+// s % 2. Loading slice s + 2 overwrites slice s, whose x pass was done in the
+// previous step; within a step no buffer is both read and written.
 // ============================================================================
 
 namespace {
 
-using fssim::gw;
-using fssim::sym_filter;
-constexpr int HALO3 = fssim::HALO;
-constexpr int WIN3  = fssim::WIN;           // 11
-constexpr int TW3   = 32;                   // tile width (= warp)
-constexpr int TH3   = 8;                    // tile height (= warps per block)
-constexpr int NT3   = TW3 * TH3;
-constexpr int SW3   = TW3 + 2 * HALO3;      // 42
-constexpr int SH3   = TH3 + 2 * HALO3;
+using namespace fssim;
 
-// Z pass over the 11-slice ring. Unlike the X/Y passes this sums the taps
-// sequentially (m = 0..10), as the original 3D kernel did. Slices s-10 .. s
-// live in slots (k + 1 + m) % 11, where slot k holds slice s.
-template <int N>
-__device__ __forceinline__ void z_filter(const float (&ring)[WIN3][N], int k, float (&sum)[N]) {
-#pragma unroll
-    for (int q = 0; q < N; ++q) sum[q] = 0.f;
-#pragma unroll
-    for (int m = 0; m < WIN3; ++m) {
-        const int slot = (k + 1 + m) % WIN3;
-        const int ad = m < HALO3 ? HALO3 - m : m - HALO3;
-        const float wt = gw(HALO3 - ad);
-#pragma unroll
-        for (int q = 0; q < N; ++q) sum[q] += ring[slot][q] * wt;
-    }
-}
+constexpr int TILE_W = 32;                       // one warp per row
+constexpr int TILE_H = 8;
+constexpr int TILE_THREADS = TILE_W * TILE_H;    // one thread per tile pixel
+constexpr int PADDED_W = TILE_W + 2 * HALO;      // tile with halo
+constexpr int PADDED_H = TILE_H + 2 * HALO;
+constexpr int PADDED_PIXELS = PADDED_W * PADDED_H;
 
-// SSIM and its partial derivatives, as in the original 3D kernel (which, unlike
-// the 2D one, neither clamps the variances nor the SSIM value).
-template <bool DERIV>
-__device__ __forceinline__ void ssim3d_from_stats(
-    const float s[5], float C1, float C2,
-    float& val, float& d_mu1, float& d_s1, float& d_s12)
-{
-    const float mu1 = s[0];
-    const float mu2 = s[2];
-    const float mu1_sq = mu1 * mu1;
-    const float mu2_sq = mu2 * mu2;
-    const float sigma1_sq = s[1] - mu1_sq;
-    const float sigma2_sq = s[3] - mu2_sq;
-    const float sigma12   = s[4] - mu1 * mu2;
+// ----------------------------------------------------------------------------
+// Volume and work description
+// ----------------------------------------------------------------------------
 
-    const float A  = mu1_sq + mu2_sq + C1;
-    const float B  = sigma1_sq + sigma2_sq + C2;
-    const float C_ = 2.f * mu1 * mu2 + C1;
-    const float D_ = 2.f * sigma12 + C2;
-
-    val = (C_ * D_) / (A * B);
-    if (DERIV) {
-        d_mu1 = (
-            (mu2 * 2.f * D_) / (A * B)
-            - (mu2 * 2.f * C_) / (A * B)
-            - (mu1 * 2.f * C_ * D_) / (A * A * B)
-            + (mu1 * 2.f * C_ * D_) / (A * B * B));
-        d_s1  = (-C_ * D_) / (A * B * B);
-        d_s12 = (2.f * C_) / (A * B);
-    }
-}
-
-// Work decomposition shared by both kernels: blockIdx.z enumerates
-// (plane, depth chunk) pairs.
-struct ZWork {
-    int p;      // plane = b * CH + c
-    int z0;     // first output slice
-    int z1;     // one past last output slice
+struct VolumeShape {
+    int channels, D, H, W;
 };
-__device__ __forceinline__ ZWork zwork(int w, int nchunks, int zc, int D) {
-    ZWork r;
-    r.p  = w / nchunks;
-    r.z0 = (w - r.p * nchunks) * zc;
-    r.z1 = min(r.z0 + zc, D);
-    return r;
+
+// Each channel of each volume in the batch is split along z into chunks, so that
+// small inputs also fill the GPU. A work item is one chunk of one channel.
+struct DepthChunks {
+    int chunks_per_channel;
+    int chunk_depth;         // output slices per chunk
+    int num_items;           // batch * channels * chunks_per_channel
+};
+
+// The slices that a block walks over for one work item: the output slices plus
+// HALO more on each side. Those outside the volume are zero and are skipped, so
+// only steps [first_active, end_active) load and blur anything.
+struct SliceWalk {
+    int channel_index;       // batch * channels + channel
+    int z_of_step_0;         // may be negative
+    int num_steps;
+    int first_active, end_active;
+
+    __device__ __forceinline__ SliceWalk(int item, const DepthChunks& chunks, int D) {
+        channel_index = item / chunks.chunks_per_channel;
+        const int chunk = item - channel_index * chunks.chunks_per_channel;
+        const int z_begin = chunk * chunks.chunk_depth;               // output slices
+        const int z_end = min(z_begin + chunks.chunk_depth, D);       // [z_begin, z_end)
+        z_of_step_0 = z_begin - HALO;
+        num_steps = (z_end - z_begin) + 2 * HALO;
+        first_active = max(0, -z_of_step_0);
+        end_active = min(num_steps, D - z_of_step_0);
+    }
+
+    __device__ __forceinline__ int z(int step) const { return z_of_step_0 + step; }
+    __device__ __forceinline__ bool active(int step) const {
+        return step >= first_active && step < end_active;
+    }
+};
+
+// Which of the two shared buffers a slice uses: step % 2, written as a bit mask
+// because the compiler does not know that step >= 0 and `%` would cost registers.
+__device__ __forceinline__ int buffer_of(int step) { return step & 1; }
+
+// ----------------------------------------------------------------------------
+// Results of the x pass in shared memory. Values of a pixel are packed into
+// vectors, which takes fewer load instructions in the y pass. (One float4 for
+// four of the statistics is not faster, and makes some GPUs run out of registers.)
+// ----------------------------------------------------------------------------
+
+struct XBlurredStats {
+    float2 stats01[PADDED_H][TILE_W];
+    float2 stats23[PADDED_H][TILE_W];
+    float  stat4[PADDED_H][TILE_W];
+
+    __device__ __forceinline__ void write(int row, int col, const float (&v)[NUM_STATS]) {
+        stats01[row][col] = make_float2(v[0], v[1]);
+        stats23[row][col] = make_float2(v[2], v[3]);
+        stat4[row][col] = v[4];
+    }
+    __device__ __forceinline__ void read(int row, int col, float (&v)[NUM_STATS]) const {
+        const float2 a = stats01[row][col];
+        const float2 b = stats23[row][col];
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+        v[4] = stat4[row][col];
+    }
+};
+
+struct XBlurredDerivs {
+    float2 derivs01[PADDED_H][TILE_W];
+    float  deriv2[PADDED_H][TILE_W];
+
+    __device__ __forceinline__ void write(int row, int col, const float (&v)[NUM_DERIVS]) {
+        derivs01[row][col] = make_float2(v[0], v[1]);
+        deriv2[row][col] = v[2];
+    }
+    __device__ __forceinline__ void read(int row, int col, float (&v)[NUM_DERIVS]) const {
+        const float2 a = derivs01[row][col];
+        v[0] = a.x; v[1] = a.y;
+        v[2] = deriv2[row][col];
+    }
+};
+
+// y pass at tile pixel (row, col): gaussian_filter() for all N values at once,
+// so that each packed vector is loaded only once. Adds to `sum`.
+template <class XBlurred, int N>
+__device__ __forceinline__ void blur_along_y(const XBlurred& x_blurred, int row, int col, float (&sum)[N]) {
+    const int center = row + HALO;
+#pragma unroll
+    for (int d = 1; d <= HALO; ++d) {
+        float above[N], below[N];
+        x_blurred.read(center - d, col, above);
+        x_blurred.read(center + d, col, below);
+#pragma unroll
+        for (int i = 0; i < N; ++i) sum[i] += (above[i] + below[i]) * gauss_weight(HALO - d);
+    }
+    float middle[N];
+    x_blurred.read(center, col, middle);
+#pragma unroll
+    for (int i = 0; i < N; ++i) sum[i] += middle[i] * gauss_weight(HALO);
 }
 
 // ----------------------------------------------------------------------------
-// Slice pipeline shared by both kernels.
-//
-// Slices s = 0 .. nslices-1 enter the ring in order; only slices with
-// 0 <= zz < D ("active", s in [sa, sb)) carry data, the others are zero.
-// Each active slice goes through
-//   LOAD  (global -> sIn[s & 1]; see below)
-//   XP    (X pass: sIn[s & 1] -> sX[s & 1])
-//   YP    (Y pass: sX[s & 1] -> registers -> ring)
-// and iteration s overlaps the stages of three slices:
-//   [issue LOAD(s+2)] | XP(s+1) | YP(s) + Z pass | [finish LOAD(s+2)] | __syncthreads
-// Within one iteration the shared buffers written (sX[(s+1)&1], sIn[s&1]) and
-// read (sIn[(s+1)&1], sX[s&1]) are disjoint, so one barrier per slice suffices
-// (the original needed three).
-//
-// How LOAD(s+2) is done (chosen by measurement on L40S / H100 / H200):
-//   forward, sm_80+: cp.async global -> shared, issued at the start of the
-//                    iteration and waited for before the barrier
-//   forward, older:  global -> shared at the end of the iteration (the
-//                    latency is hidden by the other resident block)
-//   backward:        global -> registers at the start, multiplied by dL/dmap
-//                    and stored to shared at the end (a cp.async variant
-//                    needs an extra shared pass for the products; slower)
-// The X-pass output is stored as one vector per pixel so the Y pass issues
-// 2-3 vector shared loads per row: backward float2 + float, forward float4 +
-// float, or float2 + float2 + float on sm_75 / sm_80 / sm_90 where the float4
-// layout pushes the kernel past 128 registers (8-byte spill, nvcc 12.9).
-// __launch_bounds__(.., 2) caps registers at 128; without it ptxas uses ~150
-// and occupancy halves.
+// Asynchronous copy from global to shared memory, without going through
+// registers. Available from sm_80 on.
 // ----------------------------------------------------------------------------
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define FSSIM3D_CPASYNC 1
+#define FUSED_SSIM_ASYNC_COPY 1
 #else
-#define FSSIM3D_CPASYNC 0
-#endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
-#define FSSIM3D_FWD_SPLIT_SX 1
-#else
-#define FSSIM3D_FWD_SPLIT_SX 0
+#define FUSED_SSIM_ASYNC_COPY 0
 #endif
 
-// 4-byte asynchronous global -> shared copy; zero-fills when !valid.
-__device__ __forceinline__ void cp_async4(void* smem, const float* gmem, bool valid) {
-#if FSSIM3D_CPASYNC
-    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem), "r"(valid ? 4 : 0));
-#endif
+#if FUSED_SSIM_ASYNC_COPY
+// Starts copying one float; writes 0 instead if !valid.
+__device__ __forceinline__ void start_async_copy(float* shared, const float* global, bool valid) {
+    const unsigned shared_address = (unsigned)__cvta_generic_to_shared(shared);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                 :: "r"(shared_address), "l"(global), "r"(valid ? 4 : 0));
 }
-__device__ __forceinline__ void cp_async_wait_all() {
-#if FSSIM3D_CPASYNC
+
+__device__ __forceinline__ void wait_for_async_copies() {
     asm volatile("cp.async.wait_all;\n" ::: "memory");
-#endif
 }
-
-template <int TH>
-struct Tile3 {
-    static constexpr int NT  = TW3 * TH;
-    static constexpr int SH  = TH + 2 * HALO3;
-    static constexpr int NE  = SH * SW3;               // halo tile elements
-    static constexpr int NLD = (NE + NT - 1) / NT;     // elements per thread
-};
+#endif
 
 // ----------------------------------------------------------------------------
-// Forward
+// Forward kernel
+//
+// The second argument of __launch_bounds__ asks for 2 resident blocks per SM,
+// which limits the kernel to 128 registers. Without it the compiler uses ~150
+// and only half as many blocks fit. The same holds for the backward kernel.
 // ----------------------------------------------------------------------------
-template <bool TRAIN, int TH = TH3>
-__global__ void __launch_bounds__(TW3 * TH, 2)
+template <bool STORE_DERIVS>
+__global__ void __launch_bounds__(TILE_THREADS, 2)
 fusedssim3d_fwd_kernel(
-    int D, int H, int W, int works, int nchunks, int zc,
+    VolumeShape shape, DepthChunks chunks,
     float C1, float C2,
     const float* __restrict__ img1,
     const float* __restrict__ img2,
@@ -191,180 +194,113 @@ fusedssim3d_fwd_kernel(
     float* __restrict__ dm_dsigma1_sq,
     float* __restrict__ dm_dsigma12)
 {
-    using T = Tile3<TH>;
-    constexpr int NT = T::NT, SH = T::SH, NE = T::NE;
-    __shared__ float2 sIn[2][SH][SW3];
-#if FSSIM3D_FWD_SPLIT_SX
-    __shared__ float2 sXa[2][SH][TW3];     // after X pass: stats 0, 1
-    __shared__ float2 sXc[2][SH][TW3];     //               stats 2, 3
-    __shared__ float  sXb[2][SH][TW3];     //               stat 4
-#else
-    __shared__ float4 sXa[2][SH][TW3];     // after X pass: stats 0..3
-    __shared__ float  sXb[2][SH][TW3];     //               stat 4
+    __shared__ float2 input[2][PADDED_H][PADDED_W];    // (img1, img2)
+    __shared__ XBlurredStats x_blurred[2];
+
+    const int D = shape.D, H = shape.H, W = shape.W;
+    const int col = threadIdx.x, row = threadIdx.y;
+    const int thread = row * TILE_W + col;
+    const int tile_x = blockIdx.x * TILE_W;
+    const int tile_y = blockIdx.y * TILE_H;
+    const int x = tile_x + col, y = tile_y + row;
+    const bool inside = x < W && y < H;
+    const int64_t slice_size = (int64_t)H * W;
+
+    for (int item = blockIdx.z; item < chunks.num_items; item += gridDim.z) {
+        const SliceWalk walk(item, chunks, D);
+        const int64_t channel_offset = walk.channel_index * (slice_size * D);
+
+        // Calls visit(pixel, offset, valid) for each pixel of the padded tile that
+        // this thread loads. `offset` is its position in the images.
+        auto for_each_input_pixel = [&](int step, auto visit) {
+            float2* tile = &input[buffer_of(step)][0][0];
+            for (int i = thread; i < PADDED_PIXELS; i += TILE_THREADS) {
+                const int in_y = tile_y + i / PADDED_W - HALO;
+                const int in_x = tile_x + i % PADDED_W - HALO;
+                const bool valid = in_y >= 0 && in_y < H && in_x >= 0 && in_x < W;
+                const int64_t offset = channel_offset + walk.z(step) * slice_size + (int64_t)in_y * W + in_x;
+                visit(tile + i, offset, valid);
+            }
+        };
+
+        // Loading has two halves. With asynchronous copies, the first starts the
+        // copy and the second waits for it; otherwise the second does everything.
+        auto start_load = [&](int step) {
+#if FUSED_SSIM_ASYNC_COPY
+            for_each_input_pixel(step, [&](float2* pixel, int64_t offset, bool valid) {
+                if (!valid) offset = 0;    // keep the address legal
+                start_async_copy(&pixel->x, img1 + offset, valid);
+                start_async_copy(&pixel->y, img2 + offset, valid);
+            });
 #endif
-
-    const int tx = threadIdx.x, ty = threadIdx.y;
-    const int tid = ty * TW3 + tx;
-    const int x0 = blockIdx.x * TW3, y0 = blockIdx.y * TH;
-    const int gx = x0 + tx, gy = y0 + ty;
-    const bool inside = gx < W && gy < H;
-    const int64_t plane = (int64_t)H * W;
-    const int64_t vol = plane * D;
-
-    for (int w = blockIdx.z; w < works; w += gridDim.z) {
-        const ZWork wk = zwork(w, nchunks, zc, D);
-        // offsets from the kernel arguments (not per-plane pointers): fewer
-        // live registers
-        const int64_t pbase = wk.p * vol;
-
-        // halo tile element i of slice zz (0 outside the volume)
-        auto fetch = [&](int zz, int i) {
-            const int ly = i / SW3, lx = i - (i / SW3) * SW3;
-            const int yy = y0 + ly - HALO3, xx = x0 + lx - HALO3;
-            float2 v = make_float2(0.f, 0.f);
-            if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
-                const int64_t o = pbase + zz * plane + (int64_t)yy * W + xx;
-                v.x = __ldg(img1 + o);
-                v.y = __ldg(img2 + o);
-            }
-            return v;
         };
-        // global -> sIn
-        auto load_sync = [&](int zz, int buf) {
-            for (int i = tid; i < NE; i += NT) (&sIn[buf][0][0])[i] = fetch(zz, i);
-        };
-        // cp.async global -> sIn (sm_80+)
-        auto load_async = [&](int zz, int buf) {
-            for (int i = tid; i < NE; i += NT) {
-                const int ly = i / SW3, lx = i - (i / SW3) * SW3;
-                const int yy = y0 + ly - HALO3, xx = x0 + lx - HALO3;
-                const bool ok = yy >= 0 && yy < H && xx >= 0 && xx < W;
-                const int64_t o = ok ? pbase + zz * plane + (int64_t)yy * W + xx : 0;
-                float2* d = &sIn[buf][0][0] + i;
-                cp_async4(&d->x, img1 + o, ok);
-                cp_async4(&d->y, img2 + o, ok);
-            }
-        };
-        auto xpass = [&](int buf) {
-            for (int ly = ty; ly < SH; ly += TH) {
-                float st5[5];
-                fssim::stats5(sIn[buf][ly] + tx, st5);
-#if FSSIM3D_FWD_SPLIT_SX
-                sXa[buf][ly][tx] = make_float2(st5[0], st5[1]);
-                sXc[buf][ly][tx] = make_float2(st5[2], st5[3]);
+        auto finish_load = [&](int step) {
+#if FUSED_SSIM_ASYNC_COPY
+            wait_for_async_copies();
 #else
-                sXa[buf][ly][tx] = make_float4(st5[0], st5[1], st5[2], st5[3]);
+            for_each_input_pixel(step, [&](float2* pixel, int64_t offset, bool valid) {
+                *pixel = valid ? make_float2(__ldg(img1 + offset), __ldg(img2 + offset))
+                               : make_float2(0.f, 0.f);
+            });
 #endif
-                sXb[buf][ly][tx] = st5[4];
+        };
+
+        auto blur_along_x = [&](int step) {
+            for (int r = row; r < PADDED_H; r += TILE_H) {
+                float stats[NUM_STATS];
+                filter_stats_row(input[buffer_of(step)][r] + col, stats);
+                x_blurred[buffer_of(step)].write(r, col, stats);
             }
         };
 
-        const int nslices = (wk.z1 - wk.z0) + 2 * HALO3;
-        const int zbeg = wk.z0 - HALO3;                       // zz of slice 0
-        const int sa = max(0, -zbeg);                         // first active slice
-        const int sb = min(nslices, D - zbeg);                // one past last active slice
-
-        // prologue: sX[sa&1] = XP(sa), sIn[(sa+1)&1] = slice sa+1
-        if (FSSIM3D_CPASYNC) {
-            load_async(zbeg + sa, sa & 1);
-            if (sa + 1 < sb) load_async(zbeg + sa + 1, (sa + 1) & 1);
-            cp_async_wait_all();
-            __syncthreads();
-            xpass(sa & 1);
-        } else {
-            load_sync(zbeg + sa, sa & 1);
-            __syncthreads();
-            xpass(sa & 1);
-            if (sa + 1 < sb) load_sync(zbeg + sa + 1, (sa + 1) & 1);
-        }
+        // Bring the first two slices to the state that the main loop expects
+        const int first = walk.first_active;
+        const bool has_second = first + 1 < walk.end_active;
+        start_load(first);
+        if (has_second) start_load(first + 1);
+        finish_load(first);
+        if (has_second) finish_load(first + 1);
+        __syncthreads();
+        blur_along_x(first);
         __syncthreads();
 
-        float ring[WIN3][5];
-#pragma unroll
-        for (int k = 0; k < WIN3; ++k)
-#pragma unroll
-            for (int q = 0; q < 5; ++q) ring[k][q] = 0.f;
+        SlidingWindow<NUM_STATS> window;
+        window.clear();
 
-        for (int s0 = 0; s0 < nslices; s0 += WIN3) {
+        for (int first_step = 0; first_step < walk.num_steps; first_step += WINDOW) {
 #pragma unroll
-            for (int k = 0; k < WIN3; ++k) {
-                const int s = s0 + k;
-                if (s >= nslices) break;
-                const bool act = s >= sa && s < sb;          // block-uniform
-                const bool ld2 = act && s + 2 < sb;
+            for (int k = 0; k < WINDOW; ++k) {
+                const int step = first_step + k;
+                if (step >= walk.num_steps) break;
+                const bool active = walk.active(step);
+                const bool load_ahead = active && step + 2 < walk.end_active;
 
-                if (ld2 && FSSIM3D_CPASYNC) load_async(zbeg + s + 2, s & 1);
-                // ring slot k receives slice s (s ≡ k mod 11); its old content
-                // (slice s-11) is no longer needed. Accumulate the Y pass in place.
-                float (&st)[5] = ring[k];
-#pragma unroll
-                for (int q = 0; q < 5; ++q) st[q] = 0.f;
-                if (act) {
-                    if (s + 1 < sb) xpass((s + 1) & 1);
-                    // Y pass
-                    // sym_filter for the five stats at once (same per-stat order)
-                    const int b = s & 1;
-#if FSSIM3D_FWD_SPLIT_SX
-#pragma unroll
-                    for (int d = 1; d <= HALO3; ++d) {
-                        const float2 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
-                        const float2 u2 = sXc[b][ty + HALO3 - d][tx], v2 = sXc[b][ty + HALO3 + d][tx];
-                        const float  u4 = sXb[b][ty + HALO3 - d][tx], v4 = sXb[b][ty + HALO3 + d][tx];
-                        st[0] += (u.x + v.x) * gw(HALO3 - d);
-                        st[1] += (u.y + v.y) * gw(HALO3 - d);
-                        st[2] += (u2.x + v2.x) * gw(HALO3 - d);
-                        st[3] += (u2.y + v2.y) * gw(HALO3 - d);
-                        st[4] += (u4 + v4) * gw(HALO3 - d);
-                    }
-                    const float2 c = sXa[b][ty + HALO3][tx], c2 = sXc[b][ty + HALO3][tx];
-                    st[0] += c.x * gw(HALO3);
-                    st[1] += c.y * gw(HALO3);
-                    st[2] += c2.x * gw(HALO3);
-                    st[3] += c2.y * gw(HALO3);
-                    st[4] += sXb[b][ty + HALO3][tx] * gw(HALO3);
-#else
-#pragma unroll
-                    for (int d = 1; d <= HALO3; ++d) {
-                        const float4 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
-                        const float  u4 = sXb[b][ty + HALO3 - d][tx], v4 = sXb[b][ty + HALO3 + d][tx];
-                        st[0] += (u.x + v.x) * gw(HALO3 - d);
-                        st[1] += (u.y + v.y) * gw(HALO3 - d);
-                        st[2] += (u.z + v.z) * gw(HALO3 - d);
-                        st[3] += (u.w + v.w) * gw(HALO3 - d);
-                        st[4] += (u4 + v4) * gw(HALO3 - d);
-                    }
-                    const float4 c = sXa[b][ty + HALO3][tx];
-                    st[0] += c.x * gw(HALO3);
-                    st[1] += c.y * gw(HALO3);
-                    st[2] += c.z * gw(HALO3);
-                    st[3] += c.w * gw(HALO3);
-                    st[4] += sXb[b][ty + HALO3][tx] * gw(HALO3);
-#endif
+                if (load_ahead) start_load(step + 2);
+
+                window.clear_slot(k);    // slot k == step % WINDOW is the newest
+                if (active) {
+                    if (step + 1 < walk.end_active) blur_along_x(step + 1);
+                    blur_along_y(x_blurred[buffer_of(step)], row, col, window.slots[k]);
                 }
-                if (s >= 2 * HALO3) {
-                    // Z pass for output slice z = zz(s) - 5
-                    const int z = zbeg + s - HALO3;
-                    float sum[5];
-                    z_filter(ring, k, sum);
+
+                if (step >= 2 * HALO) {    // window is full
+                    float stats[NUM_STATS];
+                    window.filter_in_order(k, stats);
                     if (inside) {
-                        float val, d_mu1, d_s1, d_s12;
-                        ssim3d_from_stats<TRAIN>(sum, C1, C2, val, d_mu1, d_s1, d_s12);
-                        const int64_t o = pbase + (int64_t)z * plane + (int64_t)gy * W + gx;
-                        ssim_map[o] = val;
-                        if (TRAIN) {
-                            dm_dmu1[o]       = d_mu1;
-                            dm_dsigma1_sq[o] = d_s1;
-                            dm_dsigma12[o]   = d_s12;
+                        const SsimPixel pixel = compute_ssim<false>(stats, C1, C2);
+                        const int z = walk.z(step) - HALO;
+                        const int64_t offset = channel_offset + z * slice_size + (int64_t)y * W + x;
+                        ssim_map[offset] = pixel.ssim;
+                        if (STORE_DERIVS) {
+                            dm_dmu1[offset]       = pixel.derivs[DM_DMU1];
+                            dm_dsigma1_sq[offset] = pixel.derivs[DM_DSIGMA1_SQ];
+                            dm_dsigma12[offset]   = pixel.derivs[DM_DSIGMA12];
                         }
                     }
                 }
-                if (act) {
-                    if (ld2) {
-                        if (FSSIM3D_CPASYNC) cp_async_wait_all();
-                        else                 load_sync(zbeg + s + 2, s & 1);
-                    }
-                    __syncthreads();
-                }
+
+                if (load_ahead) finish_load(step + 2);
+                if (active) __syncthreads();
             }
         }
         __syncthreads();
@@ -372,182 +308,200 @@ fusedssim3d_fwd_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// Backward
-//   dL/dimg1 = G*(dm_dmu1*g) + 2*img1 * G*(dm_dsigma1_sq*g) + img2 * G*(dm_dsigma12*g)
-// Same pipeline as the forward, with register prefetch of slice s+2.
+// Backward kernel
 // ----------------------------------------------------------------------------
-template <int TH = TH3>
-__global__ void __launch_bounds__(TW3 * TH, 2)
+
+// dL/dmap, read through its strides so that a broadcast gradient (e.g. from
+// mean()) does not have to be expanded in memory.
+struct StridedVolume {
+    const float* data;
+    int64_t stride_b, stride_c, stride_z, stride_y, stride_x;
+
+    __device__ __forceinline__ StridedVolume channel(int channel_index, int channels) const {
+        StridedVolume out = *this;
+        out.data += (int64_t)(channel_index / channels) * stride_b
+                  + (int64_t)(channel_index % channels) * stride_c;
+        return out;
+    }
+
+    __device__ __forceinline__ float read(int z, int y, int x) const {
+        return __ldg(data + z * stride_z + y * stride_y + x * stride_x);
+    }
+};
+
+__global__ void __launch_bounds__(TILE_THREADS, 2)
 fusedssim3d_bwd_kernel(
-    int D, int H, int W, int CH, int works, int nchunks, int zc,
+    VolumeShape shape, DepthChunks chunks,
     const float* __restrict__ img1,
     const float* __restrict__ img2,
-    const float* __restrict__ dL_dmap,
-    int64_t gsb, int64_t gsc, int64_t gsd, int64_t gsh, int64_t gsw,
+    StridedVolume dL_dmap,
     float* __restrict__ dL_dimg1,
     const float* __restrict__ dm_dmu1,
     const float* __restrict__ dm_dsigma1_sq,
     const float* __restrict__ dm_dsigma12)
 {
-    using T = Tile3<TH>;
-    constexpr int NT = T::NT, SH = T::SH, NE = T::NE, NLD = T::NLD;
-    __shared__ float sIn[2][3][SH][SW3];
-    __shared__ float2 sXa[2][SH][TW3];     // after X pass: stats 0, 1
-    __shared__ float  sXb[2][SH][TW3];     //               stat 2
+    __shared__ float input[2][NUM_DERIVS][PADDED_H][PADDED_W];    // derivative map * dL/dmap
+    __shared__ XBlurredDerivs x_blurred[2];
 
-    const int tx = threadIdx.x, ty = threadIdx.y;
-    const int tid = ty * TW3 + tx;
-    const int x0 = blockIdx.x * TW3, y0 = blockIdx.y * TH;
-    const int gx = x0 + tx, gy = y0 + ty;
-    const bool inside = gx < W && gy < H;
-    const int64_t plane = (int64_t)H * W;
-    const int64_t vol = plane * D;
+    const int D = shape.D, H = shape.H, W = shape.W;
+    const int col = threadIdx.x, row = threadIdx.y;
+    const int thread = row * TILE_W + col;
+    const int tile_x = blockIdx.x * TILE_W;
+    const int tile_y = blockIdx.y * TILE_H;
+    const int x = tile_x + col, y = tile_y + row;
+    const bool inside = x < W && y < H;
+    const int64_t slice_size = (int64_t)H * W;
 
-    for (int w = blockIdx.z; w < works; w += gridDim.z) {
-        const ZWork wk = zwork(w, nchunks, zc, D);
-        const int64_t base = wk.p * vol;
-        const float* __restrict__ G = dL_dmap + (int64_t)(wk.p / CH) * gsb + (int64_t)(wk.p % CH) * gsc;
-        const int64_t obase = base + (int64_t)gy * W + gx;
+    // Values loaded from global memory for one input pixel. They wait in
+    // registers and are multiplied only when stored to shared memory, because
+    // multiplying right away would stall until the loads complete.
+    struct LoadedPixel {
+        float derivs[NUM_DERIVS];
+        float upstream;    // dL/dmap
+    };
+    constexpr int PIXELS_PER_THREAD = (PADDED_PIXELS + TILE_THREADS - 1) / TILE_THREADS;
 
-        // raw values of halo element i: r[0..2] = dm_*, r[3] = dL/dmap (0 outside)
-        auto fetch = [&](int zz, int i, float (&r)[4]) {
-            const int ly = i / SW3, lx = i - (i / SW3) * SW3;
-            const int yy = y0 + ly - HALO3, xx = x0 + lx - HALO3;
-            r[0] = r[1] = r[2] = r[3] = 0.f;
-            if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
-                const int64_t o = base + (int64_t)zz * plane + (int64_t)yy * W + xx;
-                r[3] = __ldg(G + zz * gsd + yy * gsh + xx * gsw);
-                r[0] = __ldg(dm_dmu1 + o);
-                r[1] = __ldg(dm_dsigma1_sq + o);
-                r[2] = __ldg(dm_dsigma12 + o);
-            }
-        };
-        // products as the original computed them (outside: 0 * 0 = +0)
-        auto put = [&](int buf, int i, const float (&r)[4]) {
-            const float chain = r[3];
-            (&sIn[buf][0][0][0])[i] = r[0] * chain;
-            (&sIn[buf][1][0][0])[i] = r[1] * chain;
-            (&sIn[buf][2][0][0])[i] = r[2] * chain;
-        };
-        auto load = [&](int zz, float (&r)[NLD][4]) {
+    for (int item = blockIdx.z; item < chunks.num_items; item += gridDim.z) {
+        const SliceWalk walk(item, chunks, D);
+        const int64_t channel_offset = walk.channel_index * (slice_size * D);
+        const int64_t column_offset = channel_offset + (int64_t)y * W + x;
+        const StridedVolume upstream_channel = dL_dmap.channel(walk.channel_index, shape.channels);
+
+        auto start_load = [&](int step, LoadedPixel (&loaded)[PIXELS_PER_THREAD]) {
+            const int z = walk.z(step);
 #pragma unroll
-            for (int j = 0; j < NLD; ++j) {
-                const int i = tid + j * NT;
-                if (NE % NT == 0 || i < NE) fetch(zz, i, r[j]);
-            }
-        };
-        auto store = [&](int buf, const float (&r)[NLD][4]) {
-#pragma unroll
-            for (int j = 0; j < NLD; ++j) {
-                const int i = tid + j * NT;
-                if (NE % NT == 0 || i < NE) put(buf, i, r[j]);
-            }
-        };
-        auto load_sync = [&](int zz, int buf) {
-            for (int i = tid; i < NE; i += NT) {
-                float r[4];
-                fetch(zz, i, r);
-                put(buf, i, r);
-            }
-        };
-        auto xpass = [&](int buf) {
-            for (int ly = ty; ly < SH; ly += TH) {
-                float st3[3];
-#pragma unroll
-                for (int q = 0; q < 3; ++q) {
-                    const float* row = sIn[buf][q][ly] + tx;
-                    st3[q] = sym_filter([&](int n) { return row[n]; });
+            for (int j = 0; j < PIXELS_PER_THREAD; ++j) {
+                const int i = thread + j * TILE_THREADS;
+                if (i >= PADDED_PIXELS) continue;
+                const int in_y = tile_y + i / PADDED_W - HALO;
+                const int in_x = tile_x + i % PADDED_W - HALO;
+                if (in_y >= 0 && in_y < H && in_x >= 0 && in_x < W) {
+                    const int64_t offset = channel_offset + z * slice_size + (int64_t)in_y * W + in_x;
+                    loaded[j].upstream              = upstream_channel.read(z, in_y, in_x);
+                    loaded[j].derivs[DM_DMU1]       = __ldg(dm_dmu1 + offset);
+                    loaded[j].derivs[DM_DSIGMA1_SQ] = __ldg(dm_dsigma1_sq + offset);
+                    loaded[j].derivs[DM_DSIGMA12]   = __ldg(dm_dsigma12 + offset);
+                } else {
+                    loaded[j] = LoadedPixel{};
                 }
-                sXa[buf][ly][tx] = make_float2(st3[0], st3[1]);
-                sXb[buf][ly][tx] = st3[2];
+            }
+        };
+        auto finish_load = [&](int step, const LoadedPixel (&loaded)[PIXELS_PER_THREAD]) {
+#pragma unroll
+            for (int j = 0; j < PIXELS_PER_THREAD; ++j) {
+                const int i = thread + j * TILE_THREADS;
+                if (i >= PADDED_PIXELS) continue;
+#pragma unroll
+                for (int d = 0; d < NUM_DERIVS; ++d)
+                    (&input[buffer_of(step)][d][0][0])[i] = loaded[j].derivs[d] * loaded[j].upstream;
             }
         };
 
-        const int nslices = (wk.z1 - wk.z0) + 2 * HALO3;
-        const int zbeg = wk.z0 - HALO3;
-        const int sa = max(0, -zbeg);
-        const int sb = min(nslices, D - zbeg);
+        auto blur_along_x = [&](int step) {
+            for (int r = row; r < PADDED_H; r += TILE_H) {
+                float blurred[NUM_DERIVS];
+#pragma unroll
+                for (int d = 0; d < NUM_DERIVS; ++d) {
+                    const float* taps = input[buffer_of(step)][d][r] + col;
+                    blurred[d] = gaussian_filter([&](int k) { return taps[k]; });
+                }
+                x_blurred[buffer_of(step)].write(r, col, blurred);
+            }
+        };
 
-        load_sync(zbeg + sa, sa & 1);
+        // Bring the first two slices to the state that the main loop expects
+        for (int step = walk.first_active; step < min(walk.first_active + 2, walk.end_active); ++step) {
+            LoadedPixel loaded[PIXELS_PER_THREAD];
+            start_load(step, loaded);
+            finish_load(step, loaded);
+        }
         __syncthreads();
-        xpass(sa & 1);
-        if (sa + 1 < sb) load_sync(zbeg + sa + 1, (sa + 1) & 1);
+        blur_along_x(walk.first_active);
         __syncthreads();
 
-        float ring[WIN3][3];
-#pragma unroll
-        for (int k = 0; k < WIN3; ++k)
-#pragma unroll
-            for (int q = 0; q < 3; ++q) ring[k][q] = 0.f;
+        SlidingWindow<NUM_DERIVS> window;
+        window.clear();
 
-        for (int s0 = 0; s0 < nslices; s0 += WIN3) {
+        for (int first_step = 0; first_step < walk.num_steps; first_step += WINDOW) {
 #pragma unroll
-            for (int k = 0; k < WIN3; ++k) {
-                const int s = s0 + k;
-                if (s >= nslices) break;
-                const bool act = s >= sa && s < sb;
-                const bool ld2 = act && s + 2 < sb;
+            for (int k = 0; k < WINDOW; ++k) {
+                const int step = first_step + k;
+                if (step >= walk.num_steps) break;
+                const bool active = walk.active(step);
+                const bool load_ahead = active && step + 2 < walk.end_active;
+                const bool has_output = step >= 2 * HALO && inside;    // window is full
 
-                float r[NLD][4];
-                if (ld2) load(zbeg + s + 2, r);
-                const int z = zbeg + s - HALO3;
-                const int64_t o = obase + (int64_t)z * plane;
-                float p1 = 0.f, p2 = 0.f;
-                if (s >= 2 * HALO3 && inside) { p1 = __ldg(img1 + o); p2 = __ldg(img2 + o); }
+                LoadedPixel loaded[PIXELS_PER_THREAD];
+                if (load_ahead) start_load(step + 2, loaded);
 
-                float (&st)[3] = ring[k];   // slot k: slice s (see forward)
-#pragma unroll
-                for (int q = 0; q < 3; ++q) st[q] = 0.f;
-                if (act) {
-                    if (s + 1 < sb) xpass((s + 1) & 1);
-                    const int b = s & 1;
-#pragma unroll
-                    for (int d = 1; d <= HALO3; ++d) {
-                        const float2 u = sXa[b][ty + HALO3 - d][tx], v = sXa[b][ty + HALO3 + d][tx];
-                        const float  u2 = sXb[b][ty + HALO3 - d][tx], v2 = sXb[b][ty + HALO3 + d][tx];
-                        st[0] += (u.x + v.x) * gw(HALO3 - d);
-                        st[1] += (u.y + v.y) * gw(HALO3 - d);
-                        st[2] += (u2 + v2) * gw(HALO3 - d);
-                    }
-                    const float2 c = sXa[b][ty + HALO3][tx];
-                    st[0] += c.x * gw(HALO3);
-                    st[1] += c.y * gw(HALO3);
-                    st[2] += sXb[b][ty + HALO3][tx] * gw(HALO3);
+                // Also load the pixel for the chain rule early
+                const int64_t out_offset = column_offset + (walk.z(step) - HALO) * slice_size;
+                float pixel1 = 0.f, pixel2 = 0.f;
+                if (has_output) {
+                    pixel1 = __ldg(img1 + out_offset);
+                    pixel2 = __ldg(img2 + out_offset);
                 }
-                if (s >= 2 * HALO3) {
-                    float sum[3];
-                    z_filter(ring, k, sum);
-                    if (inside) dL_dimg1[o] = fssim::chain_rule(sum, p1, p2);
+
+                window.clear_slot(k);    // slot k == step % WINDOW is the newest
+                if (active) {
+                    if (step + 1 < walk.end_active) blur_along_x(step + 1);
+                    blur_along_y(x_blurred[buffer_of(step)], row, col, window.slots[k]);
                 }
-                if (act) {
-                    if (ld2) store(s & 1, r);
-                    __syncthreads();
+
+                if (has_output) {
+                    float blurred[NUM_DERIVS];
+                    window.filter_in_order(k, blurred);
+                    dL_dimg1[out_offset] = chain_rule(blurred, pixel1, pixel2);
                 }
+
+                if (load_ahead) finish_load(step + 2, loaded);
+                if (active) __syncthreads();
             }
         }
         __syncthreads();
     }
 }
 
-// Split depth into chunks so that there are enough blocks to fill the GPU.
-// Each chunk re-computes 10 halo slices, so chunks are kept >= 16 slices.
-struct ZSplit { int nchunks, zc, works; dim3 grid; };
-inline ZSplit zsplit(int D, int H, int W, int planes) {
-    const int tiles = ((W + TW3 - 1) / TW3) * ((H + TH3 - 1) / TH3);
-    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    const int64_t target = 8LL * sms;               // ~8 blocks per SM
-    const int64_t have = (int64_t)tiles * planes;
-    int nchunks = 1;
-    if (have < target) {
-        nchunks = (int)std::min<int64_t>((target + have - 1) / have, std::max(1, D / 16));
-        nchunks = std::max(1, nchunks);
-    }
-    ZSplit r;
-    r.zc = (D + nchunks - 1) / nchunks;
-    r.nchunks = (D + r.zc - 1) / r.zc;
-    r.works = planes * r.nchunks;
-    r.grid = dim3((W + TW3 - 1) / TW3, (H + TH3 - 1) / TH3, std::min(r.works, fssim::MAX_GRID_Z));
-    return r;
+// ----------------------------------------------------------------------------
+// Launch configuration
+// ----------------------------------------------------------------------------
+
+struct Launch3D {
+    dim3 grid;    // tiles across x tiles down x work items
+    DepthChunks chunks;
+};
+
+// Splits the depth into chunks if there are otherwise too few blocks to fill the
+// GPU. Every chunk also blurs 10 halo slices, so chunks are not made too thin.
+Launch3D plan_launch(int batch, const VolumeShape& shape) {
+    constexpr int TARGET_BLOCKS_PER_SM = 8;
+    constexpr int MIN_CHUNK_DEPTH = 16;
+
+    const int tiles_across = (shape.W + TILE_W - 1) / TILE_W;
+    const int tiles_down = (shape.H + TILE_H - 1) / TILE_H;
+    const int num_volumes = batch * shape.channels;
+    const int num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+
+    const int64_t blocks_wanted = (int64_t)TARGET_BLOCKS_PER_SM * num_sms;
+    const int64_t blocks_unsplit = (int64_t)tiles_across * tiles_down * num_volumes;
+    const int64_t chunks_wanted = (blocks_wanted + blocks_unsplit - 1) / blocks_unsplit;    // >= 1
+    const int max_chunks = std::max(1, shape.D / MIN_CHUNK_DEPTH);
+    const int num_chunks = (int)std::min<int64_t>(chunks_wanted, max_chunks);
+
+    DepthChunks chunks;
+    chunks.chunk_depth = (shape.D + num_chunks - 1) / num_chunks;
+    chunks.chunks_per_channel = (shape.D + chunks.chunk_depth - 1) / chunks.chunk_depth;
+    chunks.num_items = num_volumes * chunks.chunks_per_channel;
+    return {dim3(tiles_across, tiles_down, std::min(chunks.num_items, MAX_GRID_Z)), chunks};
+}
+
+VolumeShape shape_of(const torch::Tensor& img) {
+    VolumeShape shape;
+    shape.channels = img.size(1);
+    shape.D = img.size(2);
+    shape.H = img.size(3);
+    shape.W = img.size(4);
+    return shape;
 }
 
 } // namespace
@@ -555,7 +509,7 @@ inline ZSplit zsplit(int D, int H, int W, int planes) {
 // ------------------------------------------
 // PyTorch Interface (Forward)
 //   Returns (ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12).
-//   If train=false, derivative Tensors are empty.
+//   If train=false, the derivative maps are empty.
 // ------------------------------------------
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fusedssim3d(
@@ -566,33 +520,32 @@ fusedssim3d(
     bool train
 ) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
-    TORCH_CHECK(img1.dim() == 5 && img1.sizes() == img2.sizes(), "fused_ssim3d: expected two (B, C, D, H, W) tensors of equal shape");
-    TORCH_CHECK(img1.scalar_type() == torch::kFloat && img2.scalar_type() == torch::kFloat, "fused_ssim3d: expected float32 tensors");
-    const int B  = img1.size(0);
-    const int CH = img1.size(1);
-    const int D  = img1.size(2);
-    const int H  = img1.size(3);
-    const int W  = img1.size(4);
+    TORCH_CHECK(img1.dim() == 5 && img1.sizes() == img2.sizes(),
+                "fused_ssim3d: expected two (B, C, D, H, W) tensors of equal shape");
+    TORCH_CHECK(img1.scalar_type() == torch::kFloat && img2.scalar_type() == torch::kFloat,
+                "fused_ssim3d: expected float32 tensors");
 
     auto x = img1.contiguous();
     auto y = img2.contiguous();
-    auto ssim_map = torch::empty_like(x, torch::MemoryFormat::Contiguous);
-    auto dm_dmu1       = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
-    auto dm_dsigma1_sq = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
-    auto dm_dsigma12   = train ? torch::empty_like(ssim_map) : torch::empty({0}, x.options());
-    if (ssim_map.numel() == 0) return std::make_tuple(ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
+    auto ssim_map = torch::empty_like(x);
+    auto empty = torch::empty({0}, x.options());
+    auto dm_dmu1       = train ? torch::empty_like(x) : empty;
+    auto dm_dsigma1_sq = train ? torch::empty_like(x) : empty;
+    auto dm_dsigma12   = train ? torch::empty_like(x) : empty;
+    if (x.numel() == 0) return std::make_tuple(ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
 
-    const ZSplit zs = zsplit(D, H, W, B * CH);
-    const dim3 block(TW3, TH3);
+    const VolumeShape shape = shape_of(x);
+    const Launch3D launch = plan_launch(x.size(0), shape);
+    const dim3 block(TILE_W, TILE_H);
     auto stream = at::cuda::getCurrentCUDAStream();
     if (train) {
-        fusedssim3d_fwd_kernel<true><<<zs.grid, block, 0, stream>>>(
-            D, H, W, zs.works, zs.nchunks, zs.zc, C1, C2,
+        fusedssim3d_fwd_kernel<true><<<launch.grid, block, 0, stream>>>(
+            shape, launch.chunks, C1, C2,
             x.data_ptr<float>(), y.data_ptr<float>(), ssim_map.data_ptr<float>(),
             dm_dmu1.data_ptr<float>(), dm_dsigma1_sq.data_ptr<float>(), dm_dsigma12.data_ptr<float>());
     } else {
-        fusedssim3d_fwd_kernel<false><<<zs.grid, block, 0, stream>>>(
-            D, H, W, zs.works, zs.nchunks, zs.zc, C1, C2,
+        fusedssim3d_fwd_kernel<false><<<launch.grid, block, 0, stream>>>(
+            shape, launch.chunks, C1, C2,
             x.data_ptr<float>(), y.data_ptr<float>(), ssim_map.data_ptr<float>(),
             nullptr, nullptr, nullptr);
     }
@@ -602,6 +555,8 @@ fusedssim3d(
 
 // ------------------------------------------
 // PyTorch Interface (Backward)
+//   Takes the gradient wrt the SSIM map and the derivative maps from forward;
+//   returns dL/d(img1).
 // ------------------------------------------
 torch::Tensor
 fusedssim_backward3d(
@@ -615,32 +570,25 @@ fusedssim_backward3d(
     torch::Tensor &dm_dsigma12
 ) {
     const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
-    const int B  = img1.size(0);
-    const int CH = img1.size(1);
-    const int D  = img1.size(2);
-    const int H  = img1.size(3);
-    const int W  = img1.size(4);
-
     auto x = img1.contiguous();
     auto y = img2.contiguous();
-    auto a = dm_dmu1.contiguous();
-    auto b = dm_dsigma1_sq.contiguous();
-    auto c = dm_dsigma12.contiguous();
-    auto g = dL_dmap.expand_as(x);
-    if (g.scalar_type() != torch::kFloat) g = g.to(torch::kFloat);
+    auto dL_dimg1 = torch::empty_like(x);
+    if (x.numel() == 0) return dL_dimg1;
 
-    auto dL_dimg1 = torch::empty_like(x, torch::MemoryFormat::Contiguous);
-    if (dL_dimg1.numel() == 0) return dL_dimg1;
+    auto dmu1       = dm_dmu1.contiguous();
+    auto dsigma1_sq = dm_dsigma1_sq.contiguous();
+    auto dsigma12   = dm_dsigma12.contiguous();
+    auto upstream = dL_dmap.expand_as(x).to(torch::kFloat);    // stays broadcast
+    const StridedVolume upstream_view = {
+        upstream.data_ptr<float>(), upstream.stride(0), upstream.stride(1),
+        upstream.stride(2), upstream.stride(3), upstream.stride(4)};
 
-    const ZSplit zs = zsplit(D, H, W, B * CH);
-    const dim3 block(TW3, TH3);
-    auto stream = at::cuda::getCurrentCUDAStream();
-    fusedssim3d_bwd_kernel<><<<zs.grid, block, 0, stream>>>(
-        D, H, W, CH, zs.works, zs.nchunks, zs.zc,
-        x.data_ptr<float>(), y.data_ptr<float>(),
-        g.data_ptr<float>(), g.stride(0), g.stride(1), g.stride(2), g.stride(3), g.stride(4),
+    const VolumeShape shape = shape_of(x);
+    const Launch3D launch = plan_launch(x.size(0), shape);
+    fusedssim3d_bwd_kernel<<<launch.grid, dim3(TILE_W, TILE_H), 0, at::cuda::getCurrentCUDAStream()>>>(
+        shape, launch.chunks, x.data_ptr<float>(), y.data_ptr<float>(), upstream_view,
         dL_dimg1.data_ptr<float>(),
-        a.data_ptr<float>(), b.data_ptr<float>(), c.data_ptr<float>());
+        dmu1.data_ptr<float>(), dsigma1_sq.data_ptr<float>(), dsigma12.data_ptr<float>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return dL_dimg1;
 }

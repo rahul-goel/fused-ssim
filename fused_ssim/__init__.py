@@ -2,13 +2,13 @@ from typing import NamedTuple
 import torch.nn as nn
 import torch
 
-fusedssim_loss = None
+fusedssim_loss = None  # only available on CUDA
 if torch.cuda.is_available():
     from fused_ssim_cuda import fusedssim, fusedssim_backward, fusedssim3d, fusedssim_backward3d
     try:
         from fused_ssim_cuda import fusedssim_loss
     except ImportError:
-        fusedssim_loss = None
+        pass  # extension built before the fused loss was added
     is_3D_supported = True
 elif torch.mps.is_available():
     from fused_ssim_mps import fusedssim, fusedssim_backward
@@ -81,12 +81,23 @@ class FusedSSIMLoss(torch.autograd.Function):
         return None, None, grad * opt_grad, None, None
 
 
-def _use_fused_loss(img1, img2, padding, train):
-    return (fusedssim_loss is not None and train and torch.is_grad_enabled()
-            and img1.requires_grad and img1.is_cuda and img1.dim() == 4
-            and img1.dtype == torch.float32 and img2.dtype == torch.float32
-            and img1.numel() > 0
-            and (padding == "same" or (img1.shape[2] > 10 and img1.shape[3] > 10)))
+def _can_use_fused_loss(img1, img2, padding, train):
+    """Whether FusedSSIMLoss applies: a gradient is needed and the kernel supports the inputs."""
+    if fusedssim_loss is None or not img1.is_cuda:
+        return False
+
+    needs_grad = train and torch.is_grad_enabled() and img1.requires_grad
+    if not needs_grad:
+        return False
+
+    if img1.dim() != 4 or img1.numel() == 0:
+        return False
+    if img1.dtype != torch.float32 or img2.dtype != torch.float32:
+        return False
+
+    # "valid" padding removes 5 pixels on each side; something must be left
+    height, width = img1.shape[2:]
+    return padding == "same" or (height > 10 and width > 10)
 
 
 def fused_ssim3d(img1, img2, padding="same", train=True):
@@ -108,7 +119,7 @@ def fused_ssim(img1, img2, padding="same", train=True):
     assert padding in allowed_padding
 
     img1 = img1.contiguous()
-    if _use_fused_loss(img1, img2, padding, train):
+    if _can_use_fused_loss(img1, img2, padding, train):
         return FusedSSIMLoss.apply(C1, C2, img1, img2, padding)
     map = FusedSSIMMap.apply(C1, C2, img1, img2, padding, train, 2)
     return map.mean()
